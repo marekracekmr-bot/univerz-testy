@@ -117,7 +117,6 @@ function App() {
         <input
           type="text"
           maxLength={8}
-          placeholder="Napr. Marek"
           value={name}
           onChange={(e) => setName(e.target.value.slice(0, 8))}
           className="text-input"
@@ -127,7 +126,6 @@ function App() {
         <input
           type="text"
           maxLength={6}
-          placeholder="Napr. A7K4"
           value={roomCode}
           onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
           className="text-input code-input"
