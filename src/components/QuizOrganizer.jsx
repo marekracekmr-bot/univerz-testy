@@ -5,7 +5,6 @@ import { parseDocxQuestions } from "../utils/docxParser";
 function QuizOrganizer({ goBack }) {
   const [organizerPassword, setOrganizerPassword] = useState("");
   const [quizTitle, setQuizTitle] = useState("");
-  const [shuffleQuestions, setShuffleQuestions] = useState(false);
 
   const [parsedQuestions, setParsedQuestions] = useState([]);
   const [parseErrors, setParseErrors] = useState([]);
@@ -23,8 +22,46 @@ function QuizOrganizer({ goBack }) {
   const [error, setError] = useState("");
 
   const processedAnswersRef = useRef(new Set());
-  // Uchováva otázky lokálne u organizátora, aby sa nikdy nestratili pri Realtime aktualizácii
   const localQuestionsRef = useRef([]);
+
+  // =========================================
+  // NÁHODNÉ PREMIEŠANIE POLA (FISHER-YATES)
+  // =========================================
+
+  function shuffleArray(array) {
+    const arr = [...array];
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  // =========================================
+  // NÁHODNÉ PREMIEŠANIE OTÁZOK AJ ODPOVEDÍ
+  // =========================================
+
+  function prepareRandomizedQuestions(questions) {
+    const shuffledQuestions = shuffleArray(questions);
+
+    return shuffledQuestions.map((q) => {
+      const optionsWithFlag = q.options.map((text, idx) => ({
+        text,
+        isCorrect: idx === Number(q.correctIndex)
+      }));
+
+      const shuffledOptions = shuffleArray(optionsWithFlag);
+      const newCorrectIndex = shuffledOptions.findIndex(
+        (opt) => opt.isCorrect
+      );
+
+      return {
+        ...q,
+        options: shuffledOptions.map((opt) => opt.text),
+        correctIndex: newCorrectIndex
+      };
+    });
+  }
 
   // =========================================
   // NAČÍTANIE WORD (.DOCX) SÚBORU
@@ -260,9 +297,8 @@ function QuizOrganizer({ goBack }) {
         }
       }
 
-      const finalQuestions = shuffleQuestions
-        ? [...parsedQuestions].sort(() => Math.random() - 0.5)
-        : parsedQuestions;
+      // Náhodné poradie otázok aj náhodné rozmiestnenie možností odpovedí
+      const finalQuestions = prepareRandomizedQuestions(parsedQuestions);
 
       localQuestionsRef.current = finalQuestions;
 
@@ -968,17 +1004,6 @@ function QuizOrganizer({ goBack }) {
           }}
         />
 
-        <div style={{ margin: "15px 0" }}>
-          <label style={{ cursor: "pointer", fontSize: "15px" }}>
-            <input
-              type="checkbox"
-              checked={shuffleQuestions}
-              onChange={(e) => setShuffleQuestions(e.target.checked)}
-            />{" "}
-            Náhodné poradie otázok
-          </label>
-        </div>
-
         {error && (
           <p style={{ color: "red", fontWeight: "bold" }}>{error}</p>
         )}
@@ -989,7 +1014,7 @@ function QuizOrganizer({ goBack }) {
           style={{
             fontSize: "18px",
             padding: "12px 24px",
-            marginTop: "8px"
+            marginTop: "18px"
           }}
         >
           {loading ? "⏳ Vytváram test..." : "🚀 Vytvoriť spoločný test"}
