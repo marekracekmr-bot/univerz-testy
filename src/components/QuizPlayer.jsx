@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../supabase/supabaseClient";
 
 function QuizPlayer({ room, player, onLeave }) {
@@ -87,10 +87,59 @@ function QuizPlayer({ room, player, onLeave }) {
   }, [currentRoom?.current_question]);
 
   // =========================================
-  // ODOSLANIE ODPOVEDE
+  // VÝPOČET AKTUÁLNEJ OTÁZKY
   // =========================================
 
-  async function handleSelectAnswer(optionIndex) {
+  const currentQuestionNumber = Number(currentRoom?.current_question || 0);
+  const totalQuestions = Number(currentRoom?.total_questions || 0);
+  const questions = Array.isArray(currentRoom?.question_data)
+    ? currentRoom.question_data
+    : [];
+  const currentQ =
+    currentQuestionNumber > 0 ? questions[currentQuestionNumber - 1] : null;
+
+  // =========================================
+  // INDIVIDUÁLNE ROZHÁDZANIE ODPOVEDÍ PRE TOHTO ŽIAKA
+  // =========================================
+
+  const shuffledPlayerOptions = useMemo(() => {
+    if (!currentQ || !Array.isArray(currentQ.options)) return [];
+
+    // Každá možnosť si pamätá svoj pôvodný index z databázy
+    const items = currentQ.options.map((text, originalIndex) => ({
+      text,
+      originalIndex
+    }));
+
+    // Deterministické zamiešanie podľa ID žiaka a čísla otázky
+    // (každý žiak má iné poradie, ktoré sa mu nemení pri obnove stavu každú sekundu)
+    const seedStr = `${currentPlayer?.id || ""}-q-${currentQuestionNumber}`;
+    let hash = 2166136261;
+    for (let i = 0; i < seedStr.length; i++) {
+      hash ^= seedStr.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+
+    function nextRandom() {
+      hash += 0x6d2b79f5;
+      let t = Math.imul(hash ^ (hash >>> 15), 1 | hash);
+      t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    }
+
+    for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(nextRandom() * (i + 1));
+      [items[i], items[j]] = [items[j], items[i]];
+    }
+
+    return items;
+  }, [currentQ, currentPlayer?.id, currentQuestionNumber]);
+
+  // =========================================
+  // ODOSLANIE ODPOVEDE (POSIEĽA PÔVODNÝ INDEX)
+  // =========================================
+
+  async function handleSelectAnswer(originalOptionIndex) {
     if (
       submitting ||
       currentPlayer?.answered ||
@@ -100,14 +149,14 @@ function QuizPlayer({ room, player, onLeave }) {
       return;
     }
 
-    setSelectedAnswer(optionIndex);
+    setSelectedAnswer(originalOptionIndex);
     setSubmitting(true);
 
     try {
       const { data, error } = await supabase
         .from("quiz_players")
         .update({
-          current_answer: optionIndex,
+          current_answer: originalOptionIndex,
           answered: true
         })
         .eq("id", currentPlayer.id)
@@ -137,18 +186,6 @@ function QuizPlayer({ room, player, onLeave }) {
     }
     onLeave();
   }
-
-  // =========================================
-  // VÝPOČET AKTUÁLNEJ OTÁZKY
-  // =========================================
-
-  const currentQuestionNumber = Number(currentRoom?.current_question || 0);
-  const totalQuestions = Number(currentRoom?.total_questions || 0);
-  const questions = Array.isArray(currentRoom?.question_data)
-    ? currentRoom.question_data
-    : [];
-  const currentQ =
-    currentQuestionNumber > 0 ? questions[currentQuestionNumber - 1] : null;
 
   const testRunning = currentRoom?.status === "running";
   const testFinished = currentRoom?.status === "finished";
@@ -184,7 +221,7 @@ function QuizPlayer({ room, player, onLeave }) {
   if (testRunning && currentQ) {
     const hasAnswered =
       currentPlayer?.answered || selectedAnswer !== null;
-    const chosenIndex =
+    const chosenOriginalIndex =
       selectedAnswer !== null
         ? selectedAnswer
         : currentPlayer?.current_answer;
@@ -222,30 +259,32 @@ function QuizPlayer({ room, player, onLeave }) {
           )}
 
           <div className="options-list">
-            {currentQ.options.map((optionText, idx) => {
+            {shuffledPlayerOptions.map((item, displayIdx) => {
               let btnClass = "option-btn";
 
               if (hasAnswered) {
-                if (idx === correctIndex) {
+                if (item.originalIndex === correctIndex) {
                   btnClass += " option-correct";
-                } else if (idx === Number(chosenIndex)) {
+                } else if (
+                  item.originalIndex === Number(chosenOriginalIndex)
+                ) {
                   btnClass += " option-wrong";
                 } else {
                   btnClass += " option-disabled";
                 }
               }
 
-              const letter = String.fromCharCode(65 + idx);
+              const letter = String.fromCharCode(65 + displayIdx);
 
               return (
                 <button
-                  key={idx}
+                  key={item.originalIndex}
                   className={btnClass}
                   disabled={hasAnswered}
-                  onClick={() => handleSelectAnswer(idx)}
+                  onClick={() => handleSelectAnswer(item.originalIndex)}
                 >
                   <span className="option-letter">{letter})</span>
-                  <span className="option-label">{optionText}</span>
+                  <span className="option-label">{item.text}</span>
                 </button>
               );
             })}
@@ -254,12 +293,12 @@ function QuizPlayer({ room, player, onLeave }) {
           {hasAnswered && (
             <div
               className={`feedback-banner ${
-                Number(chosenIndex) === correctIndex
+                Number(chosenOriginalIndex) === correctIndex
                   ? "feedback-ok"
                   : "feedback-bad"
               }`}
             >
-              {Number(chosenIndex) === correctIndex ? (
+              {Number(chosenOriginalIndex) === correctIndex ? (
                 <strong>✅ SPRÁVNE!</strong>
               ) : (
                 <>
