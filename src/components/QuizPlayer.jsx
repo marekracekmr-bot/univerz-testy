@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../supabase/supabaseClient";
+import { calculateQuestionPoints } from "./QuizOrganizer";
 
 function QuizPlayer({ room, player, onLeave }) {
   const [currentRoom, setCurrentRoom] = useState(room);
   const [currentPlayer, setCurrentPlayer] = useState(player);
-  const [selectedAnswer, setSelectedAnswer] = useState(null);
+  const [checkedIndices, setCheckedIndices] = useState([]);
+  const [submittedIndices, setSubmittedIndices] = useState(null);
   const [submitting, setSubmitting] = useState(false);
 
   // =========================================
@@ -81,9 +83,10 @@ function QuizPlayer({ room, player, onLeave }) {
     };
   }, [currentRoom?.id, currentPlayer?.id]);
 
-  // Vynulovanie lokálneho výberu pri prechode na ďalšiu otázku
+  // Vynulovanie zaškrtnutých kvačiek pri prechode na ďalšiu otázku
   useEffect(() => {
-    setSelectedAnswer(null);
+    setCheckedIndices([]);
+    setSubmittedIndices(null);
   }, [currentRoom?.current_question]);
 
   // =========================================
@@ -105,14 +108,11 @@ function QuizPlayer({ room, player, onLeave }) {
   const shuffledPlayerOptions = useMemo(() => {
     if (!currentQ || !Array.isArray(currentQ.options)) return [];
 
-    // Každá možnosť si pamätá svoj pôvodný index z databázy
     const items = currentQ.options.map((text, originalIndex) => ({
       text,
       originalIndex
     }));
 
-    // Deterministické zamiešanie podľa ID žiaka a čísla otázky
-    // (každý žiak má iné poradie, ktoré sa mu nemení pri obnove stavu každú sekundu)
     const seedStr = `${currentPlayer?.id || ""}-q-${currentQuestionNumber}`;
     let hash = 2166136261;
     for (let i = 0; i < seedStr.length; i++) {
@@ -136,27 +136,49 @@ function QuizPlayer({ room, player, onLeave }) {
   }, [currentQ, currentPlayer?.id, currentQuestionNumber]);
 
   // =========================================
-  // ODOSLANIE ODPOVEDE (POSIEĽA PÔVODNÝ INDEX)
+  // ZAŠKRTÁVANIE / ODŠKRTÁVANIE KVAČKY
   // =========================================
 
-  async function handleSelectAnswer(originalOptionIndex) {
+  function toggleOption(originalOptionIndex) {
     if (
       submitting ||
       currentPlayer?.answered ||
-      selectedAnswer !== null ||
+      submittedIndices !== null ||
       currentRoom?.status !== "running"
     ) {
       return;
     }
 
-    setSelectedAnswer(originalOptionIndex);
+    setCheckedIndices((prev) =>
+      prev.includes(originalOptionIndex)
+        ? prev.filter((idx) => idx !== originalOptionIndex)
+        : [...prev, originalOptionIndex]
+    );
+  }
+
+  // =========================================
+  // ODOSLANIE ODPOVEDE DO DATABÁZY
+  // =========================================
+
+  async function handleSubmitAnswer() {
+    if (
+      submitting ||
+      currentPlayer?.answered ||
+      submittedIndices !== null ||
+      currentRoom?.status !== "running"
+    ) {
+      return;
+    }
+
+    const finalSelection = [...checkedIndices];
+    setSubmittedIndices(finalSelection);
     setSubmitting(true);
 
     try {
       const { data, error } = await supabase
         .from("quiz_players")
         .update({
-          current_answer: originalOptionIndex,
+          current_answer: finalSelection,
           answered: true
         })
         .eq("id", currentPlayer.id)
@@ -185,6 +207,11 @@ function QuizPlayer({ room, player, onLeave }) {
         .eq("id", currentPlayer.id);
     }
     onLeave();
+  }
+
+  function formatPoints(val) {
+    const num = Math.round(Number(val || 0) * 100) / 100;
+    return Number.isInteger(num) ? String(num) : num.toFixed(1).replace(".", ",");
   }
 
   const testRunning = currentRoom?.status === "running";
@@ -220,12 +247,22 @@ function QuizPlayer({ room, player, onLeave }) {
 
   if (testRunning && currentQ) {
     const hasAnswered =
-      currentPlayer?.answered || selectedAnswer !== null;
-    const chosenOriginalIndex =
-      selectedAnswer !== null
-        ? selectedAnswer
-        : currentPlayer?.current_answer;
-    const correctIndex = Number(currentQ.correctIndex);
+      currentPlayer?.answered || submittedIndices !== null;
+
+    const chosenIndices =
+      submittedIndices !== null
+        ? submittedIndices
+        : Array.isArray(currentPlayer?.current_answer)
+        ? currentPlayer.current_answer.map(Number)
+        : [];
+
+    const correctIndices = Array.isArray(currentQ.correctIndices)
+      ? currentQ.correctIndices.map(Number)
+      : [];
+
+    const earnedPoints = hasAnswered
+      ? calculateQuestionPoints(chosenIndices, correctIndices)
+      : 0;
 
     return (
       <div className="app">
@@ -240,7 +277,7 @@ function QuizPlayer({ room, player, onLeave }) {
             </strong>
           </span>
           <span>
-            ✅ <strong>{currentPlayer?.score ?? 0}</strong>
+            ✅ <strong>{formatPoints(currentPlayer?.score ?? 0)}</strong>
           </span>
         </div>
 
@@ -249,6 +286,10 @@ function QuizPlayer({ room, player, onLeave }) {
           className="card question-card"
         >
           <h2 className="question-text">{currentQ.text}</h2>
+
+          <p className="multi-hint">
+            Zaškrtni všetky správne odpovede (môže byť jedna, viacero, alebo žiadna):
+          </p>
 
           {currentQ.image && (
             <img
@@ -259,56 +300,93 @@ function QuizPlayer({ room, player, onLeave }) {
           )}
 
           <div className="options-list">
-            {shuffledPlayerOptions.map((item, displayIdx) => {
+            {shuffledPlayerOptions.map((item) => {
+              const isChecked = hasAnswered
+                ? chosenIndices.includes(item.originalIndex)
+                : checkedIndices.includes(item.originalIndex);
+
+              const isActuallyCorrect = correctIndices.includes(
+                item.originalIndex
+              );
+
               let btnClass = "option-btn";
 
+              if (!hasAnswered && isChecked) {
+                btnClass += " option-selected";
+              }
+
               if (hasAnswered) {
-                if (item.originalIndex === correctIndex) {
+                if (isActuallyCorrect && isChecked) {
                   btnClass += " option-correct";
-                } else if (
-                  item.originalIndex === Number(chosenOriginalIndex)
-                ) {
+                } else if (!isActuallyCorrect && isChecked) {
                   btnClass += " option-wrong";
+                } else if (isActuallyCorrect && !isChecked) {
+                  btnClass += " option-missed";
                 } else {
                   btnClass += " option-disabled";
                 }
               }
 
-              const letter = String.fromCharCode(65 + displayIdx);
-
               return (
                 <button
+                  type="button"
                   key={item.originalIndex}
                   className={btnClass}
                   disabled={hasAnswered}
-                  onClick={() => handleSelectAnswer(item.originalIndex)}
+                  onClick={() => toggleOption(item.originalIndex)}
                 >
-                  <span className="option-letter">{letter})</span>
+                  <span className="option-checkbox">
+                    {isChecked ? "☑" : "☐"}
+                  </span>
                   <span className="option-label">{item.text}</span>
                 </button>
               );
             })}
           </div>
 
+          {!hasAnswered && (
+            <button
+              type="button"
+              onClick={handleSubmitAnswer}
+              disabled={submitting}
+              className="primary-btn"
+              style={{ marginTop: "18px" }}
+            >
+              {submitting ? "⏳ Odosielam..." : "✔ Odoslať odpoveď"}
+            </button>
+          )}
+
           {hasAnswered && (
             <div
               className={`feedback-banner ${
-                Number(chosenOriginalIndex) === correctIndex
+                earnedPoints === 1
                   ? "feedback-ok"
+                  : earnedPoints > 0
+                  ? "feedback-partial"
                   : "feedback-bad"
               }`}
             >
-              {Number(chosenOriginalIndex) === correctIndex ? (
-                <strong>✅ SPRÁVNE!</strong>
+              {earnedPoints === 1 ? (
+                <strong>✅ ÚPLNE SPRÁVNE! (+1 bod)</strong>
+              ) : earnedPoints > 0 ? (
+                <strong>
+                  ⚠️ ČIASTOČNE SPRÁVNE (+{formatPoints(earnedPoints)} b.)
+                </strong>
               ) : (
-                <>
-                  <strong>❌ NESPRÁVNE!</strong>
-                  <div style={{ marginTop: "4px", fontSize: "14px" }}>
-                    Správna odpoveď:{" "}
-                    <strong>{currentQ.options[correctIndex]}</strong>
-                  </div>
-                </>
+                <strong>❌ NESPRÁVNE (0 b.)</strong>
               )}
+
+              <div style={{ marginTop: "6px", fontSize: "14px" }}>
+                Správne riešenie:{" "}
+                <strong>
+                  {correctIndices.length > 0
+                    ? correctIndices
+                        .map((idx) => currentQ.options[idx])
+                        .join(" | ")
+                    : "Nezaškrtnúť žiadnu možnosť"}
+                </strong>
+              </div>
+
               <div style={{ marginTop: "8px", fontSize: "14px" }}>
                 ⏳ Čakaj na ďalšiu otázku...
               </div>
@@ -324,7 +402,7 @@ function QuizPlayer({ room, player, onLeave }) {
   // =========================================
 
   if (testFinished) {
-    const score = Number(currentPlayer?.score || 0);
+    const score = Math.round(Number(currentPlayer?.score || 0) * 100) / 100;
     const percentage =
       totalQuestions > 0 ? Math.round((score / totalQuestions) * 100) : 0;
 
@@ -335,9 +413,9 @@ function QuizPlayer({ room, player, onLeave }) {
 
         <div className="card">
           <div style={{ fontSize: "20px", margin: "10px 0" }}>
-            Správne odpovede:{" "}
+            Získané body:{" "}
             <strong>
-              {score} / {totalQuestions}
+              {formatPoints(score)} / {totalQuestions}
             </strong>
           </div>
 

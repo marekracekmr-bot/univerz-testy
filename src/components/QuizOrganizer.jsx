@@ -2,6 +2,37 @@ import { useEffect, useRef, useState } from "react";
 import { supabase } from "../supabase/supabaseClient";
 import { parseDocxQuestions } from "../utils/docxParser";
 
+// Pomocná funkcia na spravodlivý výpočet bodov za jednu otázku (0 až 1 bod)
+export function calculateQuestionPoints(selectedIndices, correctIndices) {
+  const selected = Array.isArray(selectedIndices)
+    ? selectedIndices.map(Number)
+    : [];
+  const correct = Array.isArray(correctIndices)
+    ? correctIndices.map(Number)
+    : [];
+
+  // Prípad 1: Nie je správna žiadna možnosť
+  if (correct.length === 0) {
+    return selected.length === 0 ? 1 : 0;
+  }
+
+  // Prípad 2: Je správna 1 alebo viac možností
+  let hits = 0;
+  let falsePositives = 0;
+
+  for (const idx of selected) {
+    if (correct.includes(idx)) {
+      hits += 1;
+    } else {
+      falsePositives += 1;
+    }
+  }
+
+  const rawPoints = (hits - falsePositives) / correct.length;
+  const clamped = Math.max(0, Math.min(1, rawPoints));
+  return Math.round(clamped * 100) / 100;
+}
+
 function QuizOrganizer({ goBack }) {
   const [organizerPassword, setOrganizerPassword] = useState("");
   const [quizTitle, setQuizTitle] = useState("");
@@ -45,20 +76,24 @@ function QuizOrganizer({ goBack }) {
     const shuffledQuestions = shuffleArray(questions);
 
     return shuffledQuestions.map((q) => {
+      const correctSet = new Set(q.correctIndices || []);
       const optionsWithFlag = q.options.map((text, idx) => ({
         text,
-        isCorrect: idx === Number(q.correctIndex)
+        isCorrect: correctSet.has(idx)
       }));
 
       const shuffledOptions = shuffleArray(optionsWithFlag);
-      const newCorrectIndex = shuffledOptions.findIndex(
-        (opt) => opt.isCorrect
-      );
+      const newCorrectIndices = [];
+      shuffledOptions.forEach((opt, newIdx) => {
+        if (opt.isCorrect) {
+          newCorrectIndices.push(newIdx);
+        }
+      });
 
       return {
         ...q,
         options: shuffledOptions.map((opt) => opt.text),
-        correctIndex: newCorrectIndex
+        correctIndices: newCorrectIndices
       };
     });
   }
@@ -297,9 +332,7 @@ function QuizOrganizer({ goBack }) {
         }
       }
 
-      // Náhodné poradie otázok aj náhodné rozmiestnenie možností odpovedí
       const finalQuestions = prepareRandomizedQuestions(parsedQuestions);
-
       localQuestionsRef.current = finalQuestions;
 
       const { data, error: insertError } = await supabase
@@ -391,8 +424,6 @@ function QuizOrganizer({ goBack }) {
 
     if (currentQNum < 1 || !currentQ) return;
 
-    const correctIndex = Number(currentQ.correctIndex);
-
     for (const player of players) {
       const answerKey = `${player.id}-${currentQNum}`;
       if (processedAnswersRef.current.has(answerKey)) continue;
@@ -400,11 +431,15 @@ function QuizOrganizer({ goBack }) {
 
       if (!player.answered) continue;
 
-      const isCorrect =
-        Number(player.current_answer) === correctIndex;
+      const earnedPoints = calculateQuestionPoints(
+        player.current_answer,
+        currentQ.correctIndices
+      );
 
-      if (isCorrect) {
-        const newScore = Number(player.score || 0) + 1;
+      if (earnedPoints > 0) {
+        const newScore =
+          Math.round((Number(player.score || 0) + earnedPoints) * 100) / 100;
+
         const { data, error } = await supabase
           .from("quiz_players")
           .update({ score: newScore })
@@ -444,7 +479,7 @@ function QuizOrganizer({ goBack }) {
       const { error: resetError } = await supabase
         .from("quiz_players")
         .update({
-          current_answer: null,
+          current_answer: [],
           answered: false
         })
         .eq("room_id", roomId);
@@ -536,8 +571,13 @@ function QuizOrganizer({ goBack }) {
   const testRunning = room?.status === "running";
   const testFinished = room?.status === "finished";
 
+  function formatNumber(val) {
+    const num = Math.round(Number(val || 0) * 100) / 100;
+    return Number.isInteger(num) ? String(num) : num.toFixed(1).replace(".", ",");
+  }
+
   function getPlayerScoreText(player) {
-    let correct = Number(player.score || 0);
+    let points = Number(player.score || 0);
     const answerKey = `${player.id}-${currentQuestionNumber}`;
     const isCurrentEvaluated = processedAnswersRef.current.has(answerKey);
 
@@ -547,10 +587,13 @@ function QuizOrganizer({ goBack }) {
       !isCurrentEvaluated &&
       currentQObj
     ) {
-      if (Number(player.current_answer) === Number(currentQObj.correctIndex)) {
-        correct += 1;
-      }
+      points += calculateQuestionPoints(
+        player.current_answer,
+        currentQObj.correctIndices
+      );
     }
+
+    points = Math.round(points * 100) / 100;
 
     let evaluatedCount = 0;
     if (testFinished) {
@@ -562,13 +605,18 @@ function QuizOrganizer({ goBack }) {
           : currentQuestionNumber - 1;
     }
 
-    const wrong = Math.max(0, evaluatedCount - correct);
+    const lostPoints = Math.max(
+      0,
+      Math.round((evaluatedCount - points) * 100) / 100
+    );
+
     const percentage =
-      evaluatedCount > 0 ? Math.round((correct / evaluatedCount) * 100) : 0;
+      evaluatedCount > 0 ? Math.round((points / evaluatedCount) * 100) : 0;
 
     return {
-      correct,
-      wrong,
+      correctText: formatNumber(points),
+      wrongText: formatNumber(lostPoints),
+      points,
       total: totalQuestions,
       percentage
     };
@@ -581,8 +629,8 @@ function QuizOrganizer({ goBack }) {
   const sortedPlayers = [...players].sort((a, b) => {
     const scoreA = getPlayerScoreText(a);
     const scoreB = getPlayerScoreText(b);
-    if (scoreB.correct !== scoreA.correct) {
-      return scoreB.correct - scoreA.correct;
+    if (scoreB.points !== scoreA.points) {
+      return scoreB.points - scoreA.points;
     }
     return scoreB.percentage - scoreA.percentage;
   });
@@ -592,6 +640,11 @@ function QuizOrganizer({ goBack }) {
   // =========================================
 
   if (roomCode) {
+    const correctList =
+      currentQObj && Array.isArray(currentQObj.correctIndices)
+        ? currentQObj.correctIndices.map((idx) => currentQObj.options[idx])
+        : [];
+
     return (
       <div className="app">
         <h1>👑 Organizátor testu</h1>
@@ -665,8 +718,12 @@ function QuizOrganizer({ goBack }) {
                   )}
 
                   <div style={{ fontSize: "14px", color: "#1b5e20", marginTop: "6px" }}>
-                    ✅ Správna odpoveď:{" "}
-                    <strong>{currentQObj.options[currentQObj.correctIndex]}</strong>
+                    ✅ Správne odpovede:{" "}
+                    <strong>
+                      {correctList.length > 0
+                        ? correctList.join(" | ")
+                        : "Žiadna možnosť nie je správna"}
+                    </strong>
                   </div>
                 </div>
               )}
@@ -752,11 +809,11 @@ function QuizOrganizer({ goBack }) {
 
                       <span>
                         <span style={{ color: "green", fontWeight: "bold" }}>
-                          {score.correct}
+                          {score.correctText}
                         </span>
                         {" / "}
                         <span style={{ color: "red", fontWeight: "bold" }}>
-                          {score.wrong}
+                          {score.wrongText}
                         </span>
                         {" / "}
                         <strong>{score.total}</strong>{" "}
@@ -867,11 +924,11 @@ function QuizOrganizer({ goBack }) {
 
                       <span>
                         <span style={{ color: "#1b5e20", fontWeight: "bold" }}>
-                          {score.correct}
+                          {score.correctText}
                         </span>
                         {" / "}
                         <span style={{ color: "#b71c1c", fontWeight: "bold" }}>
-                          {score.wrong}
+                          {score.wrongText}
                         </span>
                         {" / "}
                         <strong>{score.total}</strong>{" "}

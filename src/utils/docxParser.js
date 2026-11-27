@@ -1,9 +1,5 @@
 import mammoth from "mammoth";
 
-/**
- * Zmenší obrázok na max. šírku 800 px a komprimuje ho do JPEG (80 %),
- * aby mal len pár desiatok kB a nezasekával databázu ani mobily žiakov.
- */
 function resizeBase64Image(base64Src, maxWidth = 800, quality = 0.8) {
   return new Promise((resolve) => {
     const img = new Image();
@@ -37,10 +33,10 @@ function resizeBase64Image(base64Src, maxWidth = 800, quality = 0.8) {
 /**
  * Formát zápisu vo Worde (.docx):
  * Každá otázka začína číslom a bodkou (napr. "1. Text otázky" alebo "1) Text otázky")
- * Pod ňou môže byť vložený obrázok (cez Ctrl+V alebo Vložiť -> Obrázok)
- * Pod otázkou sú 2 až 6 možností (riadky pod otázkou)
- * Správna odpoveď je označená hviezdičkou * na začiatku (napr. "* Krojidlo")
- * alebo hrubým písmom (Bold) vo Worde.
+ * Pod ňou môže byť vložený obrázok
+ * Pod otázkou sú možnosti odpovede
+ * Správne odpovede sú označené hviezdičkou * (napr. "* Krojidlo") alebo hrubým písmom (Bold).
+ * Môže byť označená 1 odpoveď, viacero odpovedí, alebo ŽIADNA (vtedy nedávaj * nikam).
  */
 export async function parseDocxQuestions(file) {
   const arrayBuffer = await file.arrayBuffer();
@@ -91,7 +87,7 @@ export async function parseDocxQuestions(file) {
         text: questionMatch[2].trim(),
         image: img ? img.getAttribute("src") : null,
         options: [],
-        correctIndex: -1
+        correctIndices: []
       };
       continue;
     }
@@ -123,8 +119,8 @@ export async function parseDocxQuestions(file) {
         const optionIndex = currentQuestion.options.length;
         currentQuestion.options.push(optionText);
 
-        if (isCorrect && currentQuestion.correctIndex === -1) {
-          currentQuestion.correctIndex = optionIndex;
+        if (isCorrect) {
+          currentQuestion.correctIndices.push(optionIndex);
         }
       }
     }
@@ -139,11 +135,6 @@ export async function parseDocxQuestions(file) {
     const num = q.questionNumber || idx + 1;
     if (q.options.length < 2) {
       errors.push(`Otázka č. ${num} ("${q.text}") má menej ako 2 možnosti.`);
-    }
-    if (q.correctIndex === -1) {
-      errors.push(
-        `Otázka č. ${num} ("${q.text}") nemá označenú správnu odpoveď (pridaj * pred správnu možnosť).`
-      );
     }
   });
 
