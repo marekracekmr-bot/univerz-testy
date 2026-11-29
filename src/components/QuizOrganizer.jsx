@@ -416,7 +416,6 @@ function QuizOrganizer({ goBack }) {
     setError("");
 
     try {
-      // Načítame čerstvý stav hráča z DB, aby sme neprepísali odpoveď, ktorú medzitým odoslal
       const { data: freshPlayer, error: fetchError } = await supabase
         .from("quiz_players")
         .select("*")
@@ -541,7 +540,6 @@ function QuizOrganizer({ goBack }) {
     const points =
       Math.round(Math.max(Number(player.score || 0), pointsFromMap) * 100) / 100;
 
-    // Započítavame iba už vyhodnotené otázky (priebežne), alebo všetky po ukončení testu
     const gradedCount = answerEntries.filter((item) => item?.graded !== false).length;
     const denominator = testFinished ? totalQuestions : gradedCount;
 
@@ -568,7 +566,6 @@ function QuizOrganizer({ goBack }) {
     return String(name || "").trim().slice(0, 8);
   }
 
-  // Zoznam všetkých neobodovaných textových odpovedí
   const pendingTextSubmissions = [];
   for (const player of players) {
     const answersMap = normalizeAnswersMap(player.current_answer);
@@ -608,6 +605,8 @@ function QuizOrganizer({ goBack }) {
   // =========================================
 
   if (roomCode) {
+    const scoreboardCode = `${roomCode}-V`;
+
     return (
       <div className="app">
         <h1>👑 Organizátor testu</h1>
@@ -623,17 +622,54 @@ function QuizOrganizer({ goBack }) {
             background: "#fff"
           }}
         >
-          <p style={{ margin: "4px 0" }}>Kód testu pre žiakov:</p>
-
           <div
             style={{
-              fontSize: "42px",
-              fontWeight: "bold",
-              letterSpacing: "8px",
-              margin: "8px 0"
+              display: "flex",
+              gap: "12px",
+              justifyContent: "space-around",
+              flexWrap: "wrap",
+              marginBottom: "8px"
             }}
           >
-            {roomCode}
+            <div>
+              <div style={{ fontSize: "13px", color: "#475569" }}>
+                📱 Kód pre žiakov:
+              </div>
+              <div
+                style={{
+                  fontSize: "34px",
+                  fontWeight: "bold",
+                  letterSpacing: "5px",
+                  marginTop: "4px"
+                }}
+              >
+                {roomCode}
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: "4px 12px",
+                borderRadius: "10px",
+                background: "#f1f5f9",
+                border: "1px solid #cbd5e1"
+              }}
+            >
+              <div style={{ fontSize: "13px", color: "#475569" }}>
+                📺 Kód pre tabuľu výsledkov:
+              </div>
+              <div
+                style={{
+                  fontSize: "28px",
+                  fontWeight: "bold",
+                  letterSpacing: "3px",
+                  color: "#1d4ed8",
+                  marginTop: "4px"
+                }}
+              >
+                {scoreboardCode}
+              </div>
+            </div>
           </div>
 
           <hr />

@@ -2,13 +2,15 @@ import { useState } from "react";
 import { supabase } from "./supabase/supabaseClient";
 import QuizOrganizer from "./components/QuizOrganizer";
 import QuizPlayer from "./components/QuizPlayer";
+import QuizScoreboard from "./components/QuizScoreboard";
 import { validateCleanText } from "./utils/profanityFilter";
 import "./App.css";
 
 function App() {
-  const [mode, setMode] = useState("home"); // "home" | "organizer" | "player"
+  const [mode, setMode] = useState("home"); // "home" | "organizer" | "player" | "scoreboard-login" | "scoreboard"
   const [name, setName] = useState("");
   const [roomCode, setRoomCode] = useState("");
+  const [scoreboardCode, setScoreboardCode] = useState("");
 
   const [room, setRoom] = useState(null);
   const [player, setPlayer] = useState(null);
@@ -91,9 +93,57 @@ function App() {
     }
   }
 
+  async function handleOpenScoreboard(e) {
+    e.preventDefault();
+    setMessage("");
+
+    // Prijme formát napr. "A7K9-V" aj "A7K9V" aj "A7K9"
+    const normalizedCode = scoreboardCode
+      .trim()
+      .toUpperCase()
+      .replace(/-?V$/, "");
+
+    if (!normalizedCode) {
+      setMessage("Zadaj kód pre zobrazenie výsledkov.");
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      const { data: roomData, error: roomError } = await supabase
+        .from("quiz_rooms")
+        .select("*")
+        .eq("room_code", normalizedCode)
+        .maybeSingle();
+
+      if (roomError) throw roomError;
+
+      if (!roomData) {
+        setMessage("Test s týmto kódom neexistuje.");
+        return;
+      }
+
+      setRoom(roomData);
+      setMode("scoreboard");
+    } catch (err) {
+      console.error("Chyba pri otváraní tabule:", err);
+      setMessage("Nepodarilo sa načítať výsledky. " + (err?.message || ""));
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function handleLeavePlayer() {
     setRoom(null);
     setPlayer(null);
+    setMode("home");
+    setMessage("");
+  }
+
+  function handleLeaveScoreboard() {
+    setRoom(null);
+    setScoreboardCode("");
     setMode("home");
     setMessage("");
   }
@@ -109,6 +159,54 @@ function App() {
         player={player}
         onLeave={handleLeavePlayer}
       />
+    );
+  }
+
+  if (mode === "scoreboard" && room) {
+    return (
+      <QuizScoreboard
+        initialRoom={room}
+        onLeave={handleLeaveScoreboard}
+      />
+    );
+  }
+
+  if (mode === "scoreboard-login") {
+    return (
+      <div className="app">
+        <h1>📺 Tabuľa výsledkov</h1>
+        <p>Zadaj kód výsledkov z obrazovky organizátora (napr. ABCD-V):</p>
+
+        <form onSubmit={handleOpenScoreboard} className="card">
+          <label className="field-label">Kód výsledkov:</label>
+          <input
+            type="text"
+            maxLength={8}
+            value={scoreboardCode}
+            onChange={(e) => setScoreboardCode(e.target.value.toUpperCase())}
+            className="text-input code-input"
+            autoFocus
+          />
+
+          <button type="submit" disabled={loading} className="primary-btn">
+            {loading ? "⏳ Načítavam..." : "📊 Zobraziť výsledky"}
+          </button>
+
+          {message && <p className="error-text">{message}</p>}
+        </form>
+
+        <div style={{ marginTop: "24px" }}>
+          <button
+            onClick={() => {
+              setMessage("");
+              setMode("home");
+            }}
+            className="organizer-link-btn"
+          >
+            ⬅ Späť na úvod
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -143,7 +241,25 @@ function App() {
         {message && <p className="error-text">{message}</p>}
       </form>
 
-      <div style={{ marginTop: "40px" }}>
+      <div
+        style={{
+          marginTop: "40px",
+          display: "flex",
+          justifyContent: "center",
+          gap: "12px",
+          flexWrap: "wrap"
+        }}
+      >
+        <button
+          onClick={() => {
+            setMessage("");
+            setMode("scoreboard-login");
+          }}
+          className="organizer-link-btn"
+        >
+          📺 Tabuľa výsledkov
+        </button>
+
         <button
           onClick={() => {
             setMessage("");
