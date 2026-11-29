@@ -158,6 +158,13 @@ function QuizScoreboard({ initialRoom, onLeave }) {
     return scoreB.percentage - scoreA.percentage;
   });
 
+  const leaderPlayer = sortedPlayers.length > 0 ? sortedPlayers[0] : null;
+  const leaderScore = leaderPlayer ? getPlayerScoreText(leaderPlayer) : null;
+  const leaderName =
+    leaderPlayer && leaderScore && leaderScore.points > 0
+      ? formatPlayerName(leaderPlayer.name)
+      : "—";
+
   return (
     <div className="app">
       <h1>📺 Priebežné výsledky</h1>
@@ -173,19 +180,19 @@ function QuizScoreboard({ initialRoom, onLeave }) {
           background: "#ffffff"
         }}
       >
-        <p style={{ margin: "4px 0", color: "#475569" }}>
-          Kód testu pre pripojenie:
+        <p style={{ margin: "4px 0", color: "#475569", fontSize: "16px" }}>
+          {testFinished ? "🏆 Víťaz testu:" : "Zatiaľ je na tom najlepšie:"}
         </p>
 
         <div
           style={{
-            fontSize: "40px",
+            fontSize: "38px",
             fontWeight: "bold",
-            letterSpacing: "8px",
+            color: "#15803d",
             margin: "6px 0"
           }}
         >
-          {room?.room_code}
+          {leaderName}
         </div>
 
         <hr />
@@ -225,7 +232,13 @@ function QuizScoreboard({ initialRoom, onLeave }) {
                     <strong>
                       {index + 1}. {formatPlayerName(player.name)}
                     </strong>
-                    <span style={{ color: "#16a34a", fontWeight: "600", fontSize: "14px" }}>
+                    <span
+                      style={{
+                        color: "#16a34a",
+                        fontWeight: "600",
+                        fontSize: "14px"
+                      }}
+                    >
                       Pripravený
                     </span>
                   </div>
