@@ -9,6 +9,21 @@ function normalizeAnswersMap(raw) {
   return {};
 }
 
+function createSeededRandom(seedStr) {
+  let hash = 2166136261;
+  for (let i = 0; i < seedStr.length; i++) {
+    hash ^= seedStr.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+
+  return function nextRandom() {
+    hash += 0x6d2b79f5;
+    let t = Math.imul(hash ^ (hash >>> 15), 1 | hash);
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 function QuizPlayer({ room, player, onLeave }) {
   const [currentRoom, setCurrentRoom] = useState(room);
   const [currentPlayer, setCurrentPlayer] = useState(player);
@@ -145,17 +160,36 @@ function QuizPlayer({ room, player, onLeave }) {
   }, [currentPlayer?.current_answer, showingFeedback, questionIndex]);
 
   // =========================================
-  // OTÁZKY A AKTUÁLNA OTÁZKA TOHTO ŽIAKA
+  // INDIVIDUÁLNE ROZHÁDZANIE PORADIA OTÁZOK PRE TOHTO ŽIAKA
   // =========================================
 
-  const questions = Array.isArray(currentRoom?.question_data)
-    ? currentRoom.question_data
-    : [];
+  const shuffledQuestions = useMemo(() => {
+    const rawQuestions = Array.isArray(currentRoom?.question_data)
+      ? currentRoom.question_data
+      : [];
+
+    const items = rawQuestions.map((q, originalQuestionIndex) => ({
+      ...q,
+      originalQuestionIndex
+    }));
+
+    const nextRandom = createSeededRandom(
+      `${currentPlayer?.id || ""}-questions-order`
+    );
+
+    for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(nextRandom() * (i + 1));
+      [items[i], items[j]] = [items[j], items[i]];
+    }
+
+    return items;
+  }, [currentRoom?.question_data, currentPlayer?.id]);
+
   const totalQuestions =
-    questions.length || Number(currentRoom?.total_questions || 0);
+    shuffledQuestions.length || Number(currentRoom?.total_questions || 0);
   const currentQ =
-    questionIndex >= 0 && questionIndex < questions.length
-      ? questions[questionIndex]
+    questionIndex >= 0 && questionIndex < shuffledQuestions.length
+      ? shuffledQuestions[questionIndex]
       : null;
 
   // =========================================
@@ -172,19 +206,9 @@ function QuizPlayer({ room, player, onLeave }) {
       originalIndex
     }));
 
-    const seedStr = `${currentPlayer?.id || ""}-q-${questionIndex}`;
-    let hash = 2166136261;
-    for (let i = 0; i < seedStr.length; i++) {
-      hash ^= seedStr.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-
-    function nextRandom() {
-      hash += 0x6d2b79f5;
-      let t = Math.imul(hash ^ (hash >>> 15), 1 | hash);
-      t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    }
+    const nextRandom = createSeededRandom(
+      `${currentPlayer?.id || ""}-q-${currentQ.originalQuestionIndex}`
+    );
 
     for (let i = items.length - 1; i > 0; i--) {
       const j = Math.floor(nextRandom() * (i + 1));
@@ -192,7 +216,7 @@ function QuizPlayer({ room, player, onLeave }) {
     }
 
     return items;
-  }, [currentQ, currentPlayer?.id, questionIndex]);
+  }, [currentQ, currentPlayer?.id]);
 
   // =========================================
   // ZAŠKRTÁVANIE / ODŠKRTÁVANIE KVAČKY
@@ -283,10 +307,13 @@ function QuizPlayer({ room, player, onLeave }) {
       };
     }
 
+    // Ukladáme pod pôvodným indexom otázky z DB, aby učiteľovi sedela otázka pri bodovaní
+    const dbQuestionKey = String(currentQ.originalQuestionIndex);
+
     const mergedAnswers = {
       ...existingMap,
       ...localAnswers,
-      [String(questionIndex)]: newAnswerEntry
+      [dbQuestionKey]: newAnswerEntry
     };
 
     // Zachováme prípadné už obodované položky zo servera
@@ -488,7 +515,7 @@ function QuizPlayer({ room, player, onLeave }) {
         </div>
 
         <div
-          key={`player-q-${questionIndex}`}
+          key={`player-q-${currentQ.originalQuestionIndex}`}
           className="card question-card"
         >
           <h2 className="question-text">{currentQ.text}</h2>
