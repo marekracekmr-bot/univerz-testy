@@ -41,8 +41,13 @@ function normalizeAnswersMap(raw) {
 }
 
 function QuizOrganizer({ goBack }) {
+  // "create" (notebook - vytvorenie + tabuľa pre žiakov) | "grader" (mobil - opravovanie textových odpovedí)
+  const [entryTab, setEntryTab] = useState("create");
+  const [deviceRole, setDeviceRole] = useState("board"); // "board" | "grader"
+
   const [organizerPassword, setOrganizerPassword] = useState("");
   const [quizTitle, setQuizTitle] = useState("");
+  const [joinRoomCodeInput, setJoinRoomCodeInput] = useState("");
 
   const [parsedQuestions, setParsedQuestions] = useState([]);
   const [parseErrors, setParseErrors] = useState([]);
@@ -269,7 +274,7 @@ function QuizOrganizer({ goBack }) {
   }, [roomId]);
 
   // =========================================
-  // VYTVORENIE MIESTNOSTI
+  // 1A. VYTVORENIE MIESTNOSTI (NOTEBOOK)
   // =========================================
 
   async function createRoom() {
@@ -344,6 +349,7 @@ function QuizOrganizer({ goBack }) {
 
       if (insertError) throw insertError;
 
+      setDeviceRole("board");
       setRoomCode(data.room_code);
       setRoomId(data.id);
       setRoom({
@@ -354,6 +360,69 @@ function QuizOrganizer({ goBack }) {
     } catch (err) {
       console.error("Chyba pri vytváraní miestnosti:", err);
       setError("Miestnosť sa nepodarilo vytvoriť. " + (err?.message || ""));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  // =========================================
+  // 1B. PRIPOJENIE MOBILOM NA OPRAVOVANIE TEXTOVÝCH OTÁZOK
+  // =========================================
+
+  async function connectMobileGrader(e) {
+    e.preventDefault();
+    setError("");
+
+    const cleanCode = joinRoomCodeInput.trim().toUpperCase();
+    if (!cleanCode) {
+      setError("Zadaj kód testu.");
+      return;
+    }
+
+    if (!organizerPassword.trim()) {
+      setError("Zadaj heslo organizátora.");
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      const { data: passwordCorrect, error: passwordError } =
+        await supabase.rpc("check_organizer_password", {
+          input_password: organizerPassword.trim()
+        });
+
+      if (passwordError) throw passwordError;
+
+      if (passwordCorrect !== true) {
+        setError("Nesprávne heslo organizátora.");
+        return;
+      }
+
+      const { data: roomData, error: roomError } = await supabase
+        .from("quiz_rooms")
+        .select("*")
+        .eq("room_code", cleanCode)
+        .maybeSingle();
+
+      if (roomError) throw roomError;
+
+      if (!roomData) {
+        setError("Test s týmto kódom neexistuje.");
+        return;
+      }
+
+      if (Array.isArray(roomData.question_data)) {
+        localQuestionsRef.current = roomData.question_data;
+      }
+
+      setDeviceRole("grader");
+      setRoomCode(roomData.room_code);
+      setRoomId(roomData.id);
+      setRoom(roomData);
+    } catch (err) {
+      console.error("Chyba pri pripojení mobilu:", err);
+      setError("Nepodarilo sa pripojiť k testu. " + (err?.message || ""));
     } finally {
       setLoading(false);
     }
@@ -600,16 +669,21 @@ function QuizOrganizer({ goBack }) {
     return scoreB.percentage - scoreA.percentage;
   });
 
+  const leaderPlayer = sortedPlayers.length > 0 ? sortedPlayers[0] : null;
+  const leaderScore = leaderPlayer ? getPlayerScoreText(leaderPlayer) : null;
+  const leaderName =
+    leaderPlayer && leaderScore && leaderScore.points > 0
+      ? formatPlayerName(leaderPlayer.name)
+      : "—";
+
   // =========================================
-  // OBRAZOVKA 2: ČAKÁREŇ / PRIEBEH / KONIEC
+  // OBRAZOVKA 2A: MOBILNÝ REŽIM (OPRAVOVANIE TEXTOVÝCH OTÁZOK)
   // =========================================
 
-  if (roomCode) {
-    const scoreboardCode = `${roomCode}-V`;
-
+  if (roomCode && deviceRole === "grader") {
     return (
       <div className="app">
-        <h1>👑 Organizátor testu</h1>
+        <h1>📱 Opravovanie (Mobil)</h1>
         <h2>📝 {room?.title || quizTitle}</h2>
 
         <div
@@ -617,126 +691,65 @@ function QuizOrganizer({ goBack }) {
             margin: "15px auto",
             padding: "16px",
             maxWidth: "560px",
-            border: "2px solid #ccc",
+            border: "2px solid #cbd5e1",
             borderRadius: "12px",
             background: "#fff"
           }}
         >
+          <div style={{ fontSize: "15px", color: "#334155" }}>
+            Kód testu: <strong>{roomCode}</strong> | Stav:{" "}
+            <strong>
+              {testFinished
+                ? "Ukončený"
+                : testRunning
+                ? "Prebieha"
+                : "Čaká na spustenie"}
+            </strong>
+          </div>
+
           <div
             style={{
-              display: "flex",
-              gap: "12px",
-              justifyContent: "space-around",
-              flexWrap: "wrap",
-              marginBottom: "8px"
+              margin: "10px 0",
+              padding: "8px 12px",
+              border: "1px solid #cbd5e1",
+              borderRadius: "8px",
+              background: "#f8fafc",
+              fontSize: "15px"
             }}
           >
-            <div>
-              <div style={{ fontSize: "13px", color: "#475569" }}>
-                📱 Kód pre žiakov:
-              </div>
-              <div
-                style={{
-                  fontSize: "34px",
-                  fontWeight: "bold",
-                  letterSpacing: "5px",
-                  marginTop: "4px"
-                }}
-              >
-                {roomCode}
-              </div>
-            </div>
-
-            <div
-              style={{
-                padding: "4px 12px",
-                borderRadius: "10px",
-                background: "#f1f5f9",
-                border: "1px solid #cbd5e1"
-              }}
-            >
-              <div style={{ fontSize: "13px", color: "#475569" }}>
-                📺 Kód pre tabuľu výsledkov:
-              </div>
-              <div
-                style={{
-                  fontSize: "28px",
-                  fontWeight: "bold",
-                  letterSpacing: "3px",
-                  color: "#1d4ed8",
-                  marginTop: "4px"
-                }}
-              >
-                {scoreboardCode}
-              </div>
-            </div>
+            Dokončili celý test: <strong>{completedPlayersCount}</strong> z{" "}
+            <strong>{players.length}</strong>
           </div>
 
           <hr />
 
-          <p style={{ margin: "4px 0" }}>
-            <strong>Počet otázok:</strong> {totalQuestions}
-          </p>
-
-          {/* PRIEBEH TESTU (SAMOSTATNÉ TEMPO ŽIAKOV) */}
-          {testRunning && (
-            <>
-              <hr />
-              <div
-                style={{
-                  margin: "10px 0",
-                  padding: "8px 12px",
-                  border: "2px solid #4caf50",
-                  borderRadius: "10px",
-                  fontSize: "15px"
-                }}
-              >
-                Dokončili celý test: <strong>{completedPlayersCount}</strong> z{" "}
-                <strong>{players.length}</strong>
-              </div>
-
-              <button
-                onClick={finishTest}
-                disabled={finishing}
-                style={{
-                  fontSize: "16px",
-                  padding: "10px 20px",
-                  marginTop: "6px"
-                }}
-              >
-                {finishing ? "⏳ Ukončujem..." : "🏁 Ukončiť test"}
-              </button>
-            </>
-          )}
-
-          {/* TEXTOVÉ ODPOVEDE NA OBODOVANIE (0 / 0,5 / 1) */}
-          {(testRunning || testFinished) && pendingTextSubmissions.length > 0 && (
-            <div
-              style={{
-                marginTop: "14px",
-                padding: "12px",
-                border: "2px solid #f59e0b",
-                borderRadius: "10px",
-                background: "#fffbeb",
-                textAlign: "left"
-              }}
-            >
+          {pendingTextSubmissions.length === 0 ? (
+            <div style={{ padding: "20px 10px", color: "#475569" }}>
+              <p style={{ fontSize: "17px", fontWeight: "600", margin: "0 0 6px" }}>
+                ✅ Žiadne neobodované textové odpovede
+              </p>
+              <p style={{ fontSize: "14px", margin: 0 }}>
+                Keď niektorý žiak odošle textovú odpoveď, zobrazí sa automaticky tu.
+              </p>
+            </div>
+          ) : (
+            <div style={{ textAlign: "left" }}>
               <div
                 style={{
                   fontWeight: "bold",
                   fontSize: "16px",
                   color: "#92400e",
-                  marginBottom: "8px"
+                  marginBottom: "10px"
                 }}
               >
-                ✍️ Textové odpovede na vyhodnotenie ({pendingTextSubmissions.length}):
+                ✍️ Na vyhodnotenie ({pendingTextSubmissions.length}):
               </div>
 
               <div
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  gap: "10px"
+                  gap: "12px"
                 }}
               >
                 {pendingTextSubmissions.map((item) => {
@@ -745,15 +758,25 @@ function QuizOrganizer({ goBack }) {
                     <div
                       key={item.key}
                       style={{
-                        padding: "10px",
-                        border: "1px solid #fcd34d",
-                        borderRadius: "8px",
-                        background: "#ffffff"
+                        padding: "12px",
+                        border: "2px solid #f59e0b",
+                        borderRadius: "10px",
+                        background: "#fffbeb"
                       }}
                     >
-                      <div style={{ fontSize: "14px", color: "#475569" }}>
+                      <div style={{ fontSize: "15px", color: "#1e293b" }}>
                         👤 <strong>{item.playerName}</strong> — Otázka č.{" "}
-                        {item.questionNumber}: <strong>{item.questionText}</strong>
+                        {item.questionNumber}:
+                      </div>
+                      <div
+                        style={{
+                          fontSize: "15px",
+                          fontWeight: "bold",
+                          color: "#0f172a",
+                          marginTop: "2px"
+                        }}
+                      >
+                        {item.questionText}
                       </div>
 
                       {item.referenceAnswer && (
@@ -761,7 +784,7 @@ function QuizOrganizer({ goBack }) {
                           style={{
                             fontSize: "13px",
                             color: "#15803d",
-                            marginTop: "3px"
+                            marginTop: "4px"
                           }}
                         >
                           Vzorová odpoveď: {item.referenceAnswer}
@@ -770,12 +793,12 @@ function QuizOrganizer({ goBack }) {
 
                       <div
                         style={{
-                          margin: "8px 0",
-                          padding: "8px 10px",
-                          background: "#f8fafc",
+                          margin: "10px 0",
+                          padding: "10px",
+                          background: "#ffffff",
                           border: "1px solid #cbd5e1",
-                          borderRadius: "6px",
-                          fontSize: "16px",
+                          borderRadius: "8px",
+                          fontSize: "17px",
                           fontWeight: "600",
                           color: "#0f172a"
                         }}
@@ -792,6 +815,8 @@ function QuizOrganizer({ goBack }) {
                           }
                           style={{
                             flex: 1,
+                            padding: "12px",
+                            fontSize: "17px",
                             backgroundColor: "#fee2e2",
                             borderColor: "#dc2626",
                             color: "#7f1d1d"
@@ -808,6 +833,8 @@ function QuizOrganizer({ goBack }) {
                           }
                           style={{
                             flex: 1,
+                            padding: "12px",
+                            fontSize: "17px",
                             backgroundColor: "#fef9c3",
                             borderColor: "#ca8a04",
                             color: "#713f12"
@@ -824,6 +851,8 @@ function QuizOrganizer({ goBack }) {
                           }
                           style={{
                             flex: 1,
+                            padding: "12px",
+                            fontSize: "17px",
                             backgroundColor: "#dcfce7",
                             borderColor: "#16a34a",
                             color: "#14532d"
@@ -839,66 +868,85 @@ function QuizOrganizer({ goBack }) {
             </div>
           )}
 
-          {/* TEST UKONČENÝ */}
-          {testFinished && (
+          {error && (
+            <p style={{ color: "red", fontWeight: "bold", marginTop: "12px" }}>
+              {error}
+            </p>
+          )}
+        </div>
+
+        <button onClick={goBack}>⬅ Späť</button>
+      </div>
+    );
+  }
+
+  // =========================================
+  // OBRAZOVKA 2B: NOTEBOOK / MONITOR PRE ŽIAKOV
+  // (Čakáreň s kódom -> po spustení čistá tabuľa výsledkov bez textových odpovedí)
+  // =========================================
+
+  if (roomCode && deviceRole === "board") {
+    return (
+      <div className="app">
+        <h1>{testRunning || testFinished ? "📺 Priebežné výsledky" : "👑 Organizátor testu"}</h1>
+        <h2>📝 {room?.title || quizTitle}</h2>
+
+        <div
+          style={{
+            margin: "15px auto",
+            padding: "16px",
+            maxWidth: "560px",
+            border: "2px solid #ccc",
+            borderRadius: "12px",
+            background: "#fff"
+          }}
+        >
+          {/* HORNÝ BANNER: V čakárni kód testu, počas testu kto vedie */}
+          {!testRunning && !testFinished ? (
             <>
-              <hr />
-              <h2>🏁 Test je ukončený</h2>
-              <h3>👥 Výsledky žiakov</h3>
+              <p style={{ margin: "4px 0" }}>Kód testu pre žiakov (aj pre mobil):</p>
 
               <div
                 style={{
-                  marginTop: "10px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "4px"
+                  fontSize: "42px",
+                  fontWeight: "bold",
+                  letterSpacing: "8px",
+                  margin: "8px 0"
                 }}
               >
-                {sortedPlayers.map((player, index) => {
-                  const score = getPlayerScoreText(player);
-                  return (
-                    <div
-                      key={player.id}
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        padding: "6px 10px",
-                        border: "1px solid #ccc",
-                        borderRadius: "6px",
-                        background: "#f5f5f5",
-                        fontSize: "15px"
-                      }}
-                    >
-                      <strong>
-                        {index + 1}. {formatPlayerName(player.name)}
-                      </strong>
+                {roomCode}
+              </div>
+            </>
+          ) : (
+            <>
+              <p style={{ margin: "4px 0", color: "#475569", fontSize: "16px" }}>
+                {testFinished ? "🏆 Víťaz testu:" : "Zatiaľ je na tom najlepšie:"}
+              </p>
 
-                      <span>
-                        <span style={{ color: "green", fontWeight: "bold" }}>
-                          {score.correctText}
-                        </span>
-                        {" / "}
-                        <span style={{ color: "red", fontWeight: "bold" }}>
-                          {score.wrongText}
-                        </span>
-                        {" / "}
-                        <strong>{score.total}</strong>{" "}
-                        <span style={{ color: "#333", fontWeight: "bold" }}>
-                          ({score.percentage} %)
-                        </span>
-                      </span>
-                    </div>
-                  );
-                })}
+              <div
+                style={{
+                  fontSize: "38px",
+                  fontWeight: "bold",
+                  color: "#15803d",
+                  margin: "6px 0"
+                }}
+              >
+                {leaderName}
               </div>
             </>
           )}
 
+          <hr />
+
           {/* ČAKÁREŇ */}
           {!testRunning && !testFinished && (
             <>
+              <p style={{ margin: "4px 0" }}>
+                <strong>Počet otázok:</strong> {totalQuestions}
+              </p>
+
               <hr />
+
               <h3 style={{ margin: "8px 0" }}>
                 👥 Pripojení žiaci: {players.length}
               </h3>
@@ -955,15 +1003,28 @@ function QuizOrganizer({ goBack }) {
             </>
           )}
 
-          {/* ZOZNAM HRÁČOV POČAS TESTU */}
+          {/* PRIEBEH TESTU (ČISTÝ PREHĽAD PRE ŽIAKOV BEZ TEXTOVÝCH ODPOVEDÍ) */}
           {testRunning && (
-            <div style={{ marginTop: "14px", textAlign: "left" }}>
-              <hr />
+            <>
+              <div
+                style={{
+                  margin: "10px 0 14px",
+                  padding: "8px 12px",
+                  border: "2px solid #4caf50",
+                  borderRadius: "10px",
+                  fontSize: "15px"
+                }}
+              >
+                Dokončili celý test: <strong>{completedPlayersCount}</strong> z{" "}
+                <strong>{players.length}</strong>
+              </div>
+
               <div
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  gap: "4px"
+                  gap: "5px",
+                  textAlign: "left"
                 }}
               >
                 {sortedPlayers.map((player, index) => {
@@ -975,14 +1036,14 @@ function QuizOrganizer({ goBack }) {
                         display: "flex",
                         justifyContent: "space-between",
                         alignItems: "center",
-                        padding: "5px 10px",
+                        padding: "6px 10px",
                         border: score.isFinishedPlayer
                           ? "1px solid #66bb6a"
                           : "1px solid #90caf9",
                         borderRadius: "6px",
                         background: score.isFinishedPlayer ? "#c8e6c9" : "#e3f2fd",
-                        fontSize: "15px",
-                        lineHeight: "1.2"
+                        fontSize: "16px",
+                        lineHeight: "1.25"
                       }}
                     >
                       <strong>
@@ -1016,7 +1077,74 @@ function QuizOrganizer({ goBack }) {
                   );
                 })}
               </div>
-            </div>
+
+              <button
+                onClick={finishTest}
+                disabled={finishing}
+                style={{
+                  fontSize: "16px",
+                  padding: "10px 20px",
+                  marginTop: "16px"
+                }}
+              >
+                {finishing ? "⏳ Ukončujem..." : "🏁 Ukončiť test"}
+              </button>
+            </>
+          )}
+
+          {/* TEST UKONČENÝ */}
+          {testFinished && (
+            <>
+              <h2>🏁 Test je ukončený</h2>
+              <h3>🏆 Konečné poradie</h3>
+
+              <div
+                style={{
+                  marginTop: "10px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "5px"
+                }}
+              >
+                {sortedPlayers.map((player, index) => {
+                  const score = getPlayerScoreText(player);
+                  return (
+                    <div
+                      key={player.id}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        padding: "6px 10px",
+                        border: "1px solid #ccc",
+                        borderRadius: "6px",
+                        background: "#f5f5f5",
+                        fontSize: "16px"
+                      }}
+                    >
+                      <strong>
+                        {index + 1}. {formatPlayerName(player.name)}
+                      </strong>
+
+                      <span>
+                        <span style={{ color: "green", fontWeight: "bold" }}>
+                          {score.correctText}
+                        </span>
+                        {" / "}
+                        <span style={{ color: "red", fontWeight: "bold" }}>
+                          {score.wrongText}
+                        </span>
+                        {" / "}
+                        <strong>{score.total}</strong>{" "}
+                        <span style={{ color: "#333", fontWeight: "bold" }}>
+                          ({score.percentage} %)
+                        </span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
           )}
 
           {error && (testRunning || testFinished) && (
@@ -1030,7 +1158,7 @@ function QuizOrganizer({ goBack }) {
   }
 
   // =========================================
-  // OBRAZOVKA 1: NAHRATIE .DOCX A VYTVORENIE TESTU
+  // OBRAZOVKA 1: VÝBER REŽIMU (VYTVORIŤ TEST NA NOTEBOOKU vs. PRIPOJIŤ SA MOBILOM)
   // =========================================
 
   const imagesCount = parsedQuestions.filter((q) => Boolean(q.image)).length;
@@ -1039,122 +1167,231 @@ function QuizOrganizer({ goBack }) {
   return (
     <div className="app">
       <h1>👑 Organizátor testu</h1>
-      <p>Nahraj súbor z Wordu (.docx) s pripravenými otázkami:</p>
 
       <div
         style={{
-          margin: "15px auto",
-          padding: "20px",
-          maxWidth: "520px",
-          border: "2px solid #ccc",
-          borderRadius: "12px",
-          background: "#fff"
+          display: "flex",
+          justifyContent: "center",
+          gap: "8px",
+          margin: "12px auto",
+          maxWidth: "520px"
         }}
       >
-        <p>
-          <strong>1. Heslo organizátora:</strong>
-        </p>
-        <input
-          type="password"
-          value={organizerPassword}
-          onChange={(e) => setOrganizerPassword(e.target.value)}
-          placeholder="Zadaj heslo"
-          autoComplete="off"
-          style={{
-            fontSize: "18px",
-            padding: "10px",
-            width: "280px",
-            maxWidth: "90%"
-          }}
-        />
-
-        <p style={{ marginTop: "18px" }}>
-          <strong>2. Súbor s otázkami (.docx):</strong>
-        </p>
-        <input
-          type="file"
-          accept=".docx"
-          onChange={handleFileUpload}
-          style={{ fontSize: "16px" }}
-        />
-
-        {fileName && (
-          <p style={{ fontSize: "14px", color: "#333", marginTop: "8px" }}>
-            Vybraný súbor: <strong>{fileName}</strong>
-          </p>
-        )}
-
-        {parsedQuestions.length > 0 && (
-          <div
-            style={{
-              margin: "12px 0",
-              padding: "10px",
-              background: "#e8f5e9",
-              border: "1px solid #66bb6a",
-              borderRadius: "8px",
-              fontSize: "15px"
-            }}
-          >
-            ✅ Načítaných otázok: <strong>{parsedQuestions.length}</strong> (z
-            toho s obrázkom: <strong>{imagesCount}</strong>, textových:{" "}
-            <strong>{textQuestionsCount}</strong>)
-          </div>
-        )}
-
-        {parseErrors.length > 0 && (
-          <div
-            style={{
-              margin: "12px 0",
-              padding: "10px",
-              background: "#ffebee",
-              border: "1px solid #ef5350",
-              borderRadius: "8px",
-              textAlign: "left",
-              fontSize: "14px",
-              color: "#b71c1c"
-            }}
-          >
-            <strong>⚠️ Chyby v dokumente:</strong>
-            <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
-              {parseErrors.map((errText, i) => (
-                <li key={i}>{errText}</li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        <p style={{ marginTop: "18px" }}>
-          <strong>3. Názov testu (voliteľné):</strong>
-        </p>
-        <input
-          type="text"
-          value={quizTitle}
-          onChange={(e) => setQuizTitle(e.target.value)}
-          placeholder="Napr. Ochrana rastlín - škodcovia"
-          style={{
-            fontSize: "16px",
-            padding: "10px",
-            width: "280px",
-            maxWidth: "90%"
-          }}
-        />
-
-        {error && (
-          <p style={{ color: "red", fontWeight: "bold" }}>{error}</p>
-        )}
-
         <button
-          onClick={createRoom}
-          disabled={loading || parsedQuestions.length === 0 || parseErrors.length > 0}
+          type="button"
+          onClick={() => {
+            setError("");
+            setEntryTab("create");
+          }}
           style={{
-            fontSize: "18px",
-            padding: "12px 24px",
-            marginTop: "18px"
+            flex: 1,
+            backgroundColor: entryTab === "create" ? "#2563eb" : "#ffffff",
+            color: entryTab === "create" ? "#ffffff" : "#0f172a",
+            borderColor: entryTab === "create" ? "#2563eb" : "#94a3b8"
           }}
         >
-          {loading ? "⏳ Vytváram test..." : "🚀 Vytvoriť spoločný test"}
+          💻 Vytvoriť test (Notebook)
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setError("");
+            setEntryTab("grader");
+          }}
+          style={{
+            flex: 1,
+            backgroundColor: entryTab === "grader" ? "#2563eb" : "#ffffff",
+            color: entryTab === "grader" ? "#ffffff" : "#0f172a",
+            borderColor: entryTab === "grader" ? "#2563eb" : "#94a3b8"
+          }}
+        >
+          📱 Opravovať (Mobil)
         </button>
       </div>
+
+      {entryTab === "grader" ? (
+        <form
+          onSubmit={connectMobileGrader}
+          style={{
+            margin: "15px auto",
+            padding: "20px",
+            maxWidth: "520px",
+            border: "2px solid #ccc",
+            borderRadius: "12px",
+            background: "#fff"
+          }}
+        >
+          <p style={{ marginTop: 0, color: "#475569" }}>
+            Zadaj kód testu z obrazovky a heslo organizátora na opravovanie textových otázok:
+          </p>
+
+          <p>
+            <strong>1. Kód testu:</strong>
+          </p>
+          <input
+            type="text"
+            maxLength={6}
+            value={joinRoomCodeInput}
+            onChange={(e) => setJoinRoomCodeInput(e.target.value.toUpperCase())}
+            placeholder="Napr. A7K9"
+            className="text-input code-input"
+            style={{ width: "280px", maxWidth: "90%" }}
+          />
+
+          <p style={{ marginTop: "18px" }}>
+            <strong>2. Heslo organizátora:</strong>
+          </p>
+          <input
+            type="password"
+            value={organizerPassword}
+            onChange={(e) => setOrganizerPassword(e.target.value)}
+            placeholder="Zadaj heslo"
+            autoComplete="off"
+            style={{
+              fontSize: "18px",
+              padding: "10px",
+              width: "280px",
+              maxWidth: "90%"
+            }}
+          />
+
+          {error && (
+            <p style={{ color: "red", fontWeight: "bold" }}>{error}</p>
+          )}
+
+          <button
+            type="submit"
+            disabled={loading}
+            style={{
+              fontSize: "18px",
+              padding: "12px 24px",
+              marginTop: "18px"
+            }}
+          >
+            {loading ? "⏳ Pripájam..." : "✍️ Otvoriť opravovanie"}
+          </button>
+        </form>
+      ) : (
+        <div
+          style={{
+            margin: "15px auto",
+            padding: "20px",
+            maxWidth: "520px",
+            border: "2px solid #ccc",
+            borderRadius: "12px",
+            background: "#fff"
+          }}
+        >
+          <p style={{ marginTop: 0, color: "#475569" }}>
+            Nahraj súbor z Wordu (.docx) s pripravenými otázkami:
+          </p>
+
+          <p>
+            <strong>1. Heslo organizátora:</strong>
+          </p>
+          <input
+            type="password"
+            value={organizerPassword}
+            onChange={(e) => setOrganizerPassword(e.target.value)}
+            placeholder="Zadaj heslo"
+            autoComplete="off"
+            style={{
+              fontSize: "18px",
+              padding: "10px",
+              width: "280px",
+              maxWidth: "90%"
+            }}
+          />
+
+          <p style={{ marginTop: "18px" }}>
+            <strong>2. Súbor s otázkami (.docx):</strong>
+          </p>
+          <input
+            type="file"
+            accept=".docx"
+            onChange={handleFileUpload}
+            style={{ fontSize: "16px" }}
+          />
+
+          {fileName && (
+            <p style={{ fontSize: "14px", color: "#333", marginTop: "8px" }}>
+              Vybraný súbor: <strong>{fileName}</strong>
+            </p>
+          )}
+
+          {parsedQuestions.length > 0 && (
+            <div
+              style={{
+                margin: "12px 0",
+                padding: "10px",
+                background: "#e8f5e9",
+                border: "1px solid #66bb6a",
+                borderRadius: "8px",
+                fontSize: "15px"
+              }}
+            >
+              ✅ Načítaných otázok: <strong>{parsedQuestions.length}</strong> (z
+              toho s obrázkom: <strong>{imagesCount}</strong>, textových:{" "}
+              <strong>{textQuestionsCount}</strong>)
+            </div>
+          )}
+
+          {parseErrors.length > 0 && (
+            <div
+              style={{
+                margin: "12px 0",
+                padding: "10px",
+                background: "#ffebee",
+                border: "1px solid #ef5350",
+                borderRadius: "8px",
+                textAlign: "left",
+                fontSize: "14px",
+                color: "#b71c1c"
+              }}
+            >
+              <strong>⚠️ Chyby v dokumente:</strong>
+              <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
+                {parseErrors.map((errText, i) => (
+                  <li key={i}>{errText}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <p style={{ marginTop: "18px" }}>
+            <strong>3. Názov testu (voliteľné):</strong>
+          </p>
+          <input
+            type="text"
+            value={quizTitle}
+            onChange={(e) => setQuizTitle(e.target.value)}
+            placeholder="Napr. Ochrana rastlín - škodcovia"
+            style={{
+              fontSize: "16px",
+              padding: "10px",
+              width: "280px",
+              maxWidth: "90%"
+            }}
+          />
+
+          {error && (
+            <p style={{ color: "red", fontWeight: "bold" }}>{error}</p>
+          )}
+
+          <button
+            onClick={createRoom}
+            disabled={loading || parsedQuestions.length === 0 || parseErrors.length > 0}
+            style={{
+              fontSize: "18px",
+              padding: "12px 24px",
+              marginTop: "18px"
+            }}
+          >
+            {loading ? "⏳ Vytváram test..." : "🚀 Vytvoriť spoločný test"}
+          </button>
+        </div>
+      )}
 
       <button onClick={goBack}>⬅ Späť</button>
     </div>
