@@ -59,6 +59,11 @@ function App() {
         return;
       }
 
+      if (roomData.status !== "waiting") {
+        setMessage("Test už prebieha, nie je možné sa pripojiť.");
+        return;
+      }
+
       const { data: playerData, error: playerError } = await supabase
         .from("quiz_players")
         .insert([

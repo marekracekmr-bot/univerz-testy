@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { supabase } from "../supabase/supabaseClient";
 import { parseDocxQuestions } from "../utils/docxParser";
 
-// Pomocná funkcia na spravodlivý výpočet bodov za jednu otázku (0 až 1 bod)
+// Pomocná funkcia na spravodlivý výpočet bodov za jednu výberovú otázku (0 až 1 bod)
 export function calculateQuestionPoints(selectedIndices, correctIndices) {
   const selected = Array.isArray(selectedIndices)
     ? selectedIndices.map(Number)
@@ -33,6 +33,13 @@ export function calculateQuestionPoints(selectedIndices, correctIndices) {
   return Math.round(clamped * 100) / 100;
 }
 
+function normalizeAnswersMap(raw) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw;
+  }
+  return {};
+}
+
 function QuizOrganizer({ goBack }) {
   const [organizerPassword, setOrganizerPassword] = useState("");
   const [quizTitle, setQuizTitle] = useState("");
@@ -48,11 +55,10 @@ function QuizOrganizer({ goBack }) {
 
   const [loading, setLoading] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [changingQuestion, setChangingQuestion] = useState(false);
   const [finishing, setFinishing] = useState(false);
+  const [gradingKey, setGradingKey] = useState(null);
   const [error, setError] = useState("");
 
-  const processedAnswersRef = useRef(new Set());
   const localQuestionsRef = useRef([]);
 
   // =========================================
@@ -76,6 +82,10 @@ function QuizOrganizer({ goBack }) {
     const shuffledQuestions = shuffleArray(questions);
 
     return shuffledQuestions.map((q) => {
+      if (q.type === "text" || !Array.isArray(q.options) || q.options.length === 0) {
+        return { ...q };
+      }
+
       const correctSet = new Set(q.correctIndices || []);
       const optionsWithFlag = q.options.map((text, idx) => ({
         text,
@@ -143,24 +153,6 @@ function QuizOrganizer({ goBack }) {
       );
     }
     return code;
-  }
-
-  // =========================================
-  // AKTUÁLNA OTÁZKA
-  // =========================================
-
-  function getCurrentQuestion() {
-    const questionNumber = Number(room?.current_question || 0);
-    if (questionNumber < 1) return null;
-
-    const dbQuestions = Array.isArray(room?.question_data)
-      ? room.question_data
-      : [];
-
-    const questions =
-      dbQuestions.length > 0 ? dbQuestions : localQuestionsRef.current;
-
-    return questions[questionNumber - 1] || null;
   }
 
   // =========================================
@@ -267,7 +259,7 @@ function QuizOrganizer({ goBack }) {
 
     const fallbackInterval = setInterval(() => {
       loadPlayers(roomId);
-    }, 1000);
+    }, 1500);
 
     return () => {
       clearInterval(fallbackInterval);
@@ -352,7 +344,6 @@ function QuizOrganizer({ goBack }) {
 
       if (insertError) throw insertError;
 
-      processedAnswersRef.current = new Set();
       setRoomCode(data.room_code);
       setRoomId(data.id);
       setRoom({
@@ -397,7 +388,6 @@ function QuizOrganizer({ goBack }) {
 
       if (updateError) throw updateError;
 
-      processedAnswersRef.current = new Set();
       setRoom((prev) => ({
         ...(prev || {}),
         ...data,
@@ -415,101 +405,69 @@ function QuizOrganizer({ goBack }) {
   }
 
   // =========================================
-  // VYHODNOTENIE AKTUÁLNEJ OTÁZKY DO DB
+  // OBODOVANIE TEXTOVEJ ODPOVEDE ŽIAKA (0 / 0,5 / 1)
   // =========================================
 
-  async function evaluateCurrentQuestion() {
-    const currentQNum = Number(room?.current_question || 0);
-    const currentQ = getCurrentQuestion();
+  async function gradeTextAnswer(playerId, qIndexKey, awardedPoints) {
+    const key = `${playerId}-${qIndexKey}`;
+    if (gradingKey === key) return;
 
-    if (currentQNum < 1 || !currentQ) return;
-
-    for (const player of players) {
-      const answerKey = `${player.id}-${currentQNum}`;
-      if (processedAnswersRef.current.has(answerKey)) continue;
-      processedAnswersRef.current.add(answerKey);
-
-      if (!player.answered) continue;
-
-      const earnedPoints = calculateQuestionPoints(
-        player.current_answer,
-        currentQ.correctIndices
-      );
-
-      if (earnedPoints > 0) {
-        const newScore =
-          Math.round((Number(player.score || 0) + earnedPoints) * 100) / 100;
-
-        const { data, error } = await supabase
-          .from("quiz_players")
-          .update({ score: newScore })
-          .eq("id", player.id)
-          .select()
-          .single();
-
-        if (!error && data) {
-          setPlayers((prev) =>
-            prev.map((p) => (p.id === data.id ? data : p))
-          );
-        }
-      }
-    }
-  }
-
-  // =========================================
-  // ĎALŠIA OTÁZKA
-  // =========================================
-
-  async function nextQuestion() {
-    if (!roomId || !room) return;
-
-    const currentQNum = Number(room.current_question || 0);
-    const totalQ = Number(room.total_questions || 0);
-
-    if (currentQNum < 1 || currentQNum > totalQ) return;
-
+    setGradingKey(key);
     setError("");
-    setChangingQuestion(true);
 
     try {
-      await evaluateCurrentQuestion();
+      // Načítame čerstvý stav hráča z DB, aby sme neprepísali odpoveď, ktorú medzitým odoslal
+      const { data: freshPlayer, error: fetchError } = await supabase
+        .from("quiz_players")
+        .select("*")
+        .eq("id", playerId)
+        .single();
 
-      if (currentQNum >= totalQ) return;
+      if (fetchError || !freshPlayer) throw fetchError;
 
-      const { error: resetError } = await supabase
+      const answersMap = normalizeAnswersMap(freshPlayer.current_answer);
+      const targetAnswer = answersMap[qIndexKey];
+      if (!targetAnswer) return;
+
+      const updatedAnswers = {
+        ...answersMap,
+        [qIndexKey]: {
+          ...targetAnswer,
+          points: Number(awardedPoints),
+          graded: true
+        }
+      };
+
+      const newScore =
+        Math.round(
+          Object.values(updatedAnswers).reduce(
+            (sum, item) => sum + Number(item?.points || 0),
+            0
+          ) * 100
+        ) / 100;
+
+      const { data: updatedPlayer, error: updateError } = await supabase
         .from("quiz_players")
         .update({
-          current_answer: [],
-          answered: false
+          current_answer: updatedAnswers,
+          score: newScore
         })
-        .eq("room_id", roomId);
-
-      if (resetError) throw resetError;
-
-      const { data, error: updateError } = await supabase
-        .from("quiz_rooms")
-        .update({
-          current_question: currentQNum + 1
-        })
-        .eq("id", roomId)
+        .eq("id", playerId)
         .select()
         .single();
 
       if (updateError) throw updateError;
 
-      setRoom((prev) => ({
-        ...(prev || {}),
-        ...data,
-        question_data:
-          Array.isArray(data?.question_data) && data.question_data.length > 0
-            ? data.question_data
-            : localQuestionsRef.current
-      }));
+      if (updatedPlayer) {
+        setPlayers((prev) =>
+          prev.map((p) => (p.id === updatedPlayer.id ? updatedPlayer : p))
+        );
+      }
     } catch (err) {
-      console.error("Chyba pri prechode na ďalšiu otázku:", err);
-      setError("Nepodarilo sa prejsť na ďalšiu otázku. " + (err?.message || ""));
+      console.error("Chyba pri bodovaní textovej odpovede:", err);
+      setError("Nepodarilo sa uložiť hodnotenie odpovede.");
     } finally {
-      setChangingQuestion(false);
+      setGradingKey(null);
     }
   }
 
@@ -524,13 +482,6 @@ function QuizOrganizer({ goBack }) {
     setFinishing(true);
 
     try {
-      const currentQNum = Number(room.current_question || 0);
-      const totalQ = Number(room.total_questions || 0);
-
-      if (room.status === "running" && currentQNum === totalQ) {
-        await evaluateCurrentQuestion();
-      }
-
       const { data, error: updateError } = await supabase
         .from("quiz_rooms")
         .update({
@@ -560,14 +511,15 @@ function QuizOrganizer({ goBack }) {
   }
 
   // =========================================
-  // STAV A OKAMŽITÝ PREPOČET VÝSLEDKOV
+  // STAV A PREPOČET VÝSLEDKOV ŽIAKOV
   // =========================================
 
-  const currentQuestionNumber = Number(room?.current_question || 0);
-  const totalQuestions = Number(room?.total_questions || 0);
-  const currentQObj = getCurrentQuestion();
+  const questionsList =
+    Array.isArray(room?.question_data) && room.question_data.length > 0
+      ? room.question_data
+      : localQuestionsRef.current;
 
-  const answeredPlayers = players.filter((p) => p.answered).length;
+  const totalQuestions = Number(room?.total_questions || questionsList.length || 0);
   const testRunning = room?.status === "running";
   const testFinished = room?.status === "finished";
 
@@ -577,46 +529,36 @@ function QuizOrganizer({ goBack }) {
   }
 
   function getPlayerScoreText(player) {
-    let points = Number(player.score || 0);
-    const answerKey = `${player.id}-${currentQuestionNumber}`;
-    const isCurrentEvaluated = processedAnswersRef.current.has(answerKey);
+    const answersMap = normalizeAnswersMap(player.current_answer);
+    const answerEntries = Object.values(answersMap);
+    const answeredCount = answerEntries.length;
 
-    if (
-      testRunning &&
-      player.answered &&
-      !isCurrentEvaluated &&
-      currentQObj
-    ) {
-      points += calculateQuestionPoints(
-        player.current_answer,
-        currentQObj.correctIndices
-      );
-    }
+    const pointsFromMap = answerEntries.reduce(
+      (sum, item) => sum + Number(item?.points || 0),
+      0
+    );
 
-    points = Math.round(points * 100) / 100;
+    const points =
+      Math.round(Math.max(Number(player.score || 0), pointsFromMap) * 100) / 100;
 
-    let evaluatedCount = 0;
-    if (testFinished) {
-      evaluatedCount = totalQuestions;
-    } else if (testRunning && currentQuestionNumber > 0) {
-      evaluatedCount =
-        player.answered || isCurrentEvaluated
-          ? currentQuestionNumber
-          : currentQuestionNumber - 1;
-    }
+    // Započítavame iba už vyhodnotené otázky (priebežne), alebo všetky po ukončení testu
+    const gradedCount = answerEntries.filter((item) => item?.graded !== false).length;
+    const denominator = testFinished ? totalQuestions : gradedCount;
 
     const lostPoints = Math.max(
       0,
-      Math.round((evaluatedCount - points) * 100) / 100
+      Math.round((denominator - points) * 100) / 100
     );
 
     const percentage =
-      evaluatedCount > 0 ? Math.round((points / evaluatedCount) * 100) : 0;
+      denominator > 0 ? Math.round((points / denominator) * 100) : 0;
 
     return {
       correctText: formatNumber(points),
       wrongText: formatNumber(lostPoints),
       points,
+      answeredCount,
+      isFinishedPlayer: totalQuestions > 0 && answeredCount >= totalQuestions,
       total: totalQuestions,
       percentage
     };
@@ -625,6 +567,32 @@ function QuizOrganizer({ goBack }) {
   function formatPlayerName(name) {
     return String(name || "").trim().slice(0, 8);
   }
+
+  // Zoznam všetkých neobodovaných textových odpovedí
+  const pendingTextSubmissions = [];
+  for (const player of players) {
+    const answersMap = normalizeAnswersMap(player.current_answer);
+    for (const [qIdxKey, ans] of Object.entries(answersMap)) {
+      if (ans?.type === "text" && !ans?.graded) {
+        const qIdx = Number(qIdxKey);
+        const qObj = questionsList[qIdx];
+        pendingTextSubmissions.push({
+          key: `${player.id}-${qIdxKey}`,
+          playerId: player.id,
+          playerName: formatPlayerName(player.name),
+          qIndexKey: qIdxKey,
+          questionNumber: qIdx + 1,
+          questionText: qObj?.text || `Otázka č. ${qIdx + 1}`,
+          referenceAnswer: qObj?.referenceAnswer || "",
+          studentText: ans.text || ""
+        });
+      }
+    }
+  }
+
+  const completedPlayersCount = players.filter(
+    (p) => getPlayerScoreText(p).isFinishedPlayer
+  ).length;
 
   const sortedPlayers = [...players].sort((a, b) => {
     const scoreA = getPlayerScoreText(a);
@@ -640,11 +608,6 @@ function QuizOrganizer({ goBack }) {
   // =========================================
 
   if (roomCode) {
-    const correctList =
-      currentQObj && Array.isArray(currentQObj.correctIndices)
-        ? currentQObj.correctIndices.map((idx) => currentQObj.options[idx])
-        : [];
-
     return (
       <div className="app">
         <h1>👑 Organizátor testu</h1>
@@ -679,55 +642,10 @@ function QuizOrganizer({ goBack }) {
             <strong>Počet otázok:</strong> {totalQuestions}
           </p>
 
-          {/* AKTUÁLNA OTÁZKA */}
+          {/* PRIEBEH TESTU (SAMOSTATNÉ TEMPO ŽIAKOV) */}
           {testRunning && (
             <>
               <hr />
-              <h2 style={{ margin: "8px 0" }}>
-                📝 Otázka {currentQuestionNumber} / {totalQuestions}
-              </h2>
-
-              {currentQObj && (
-                <div
-                  key={`org-q-${currentQuestionNumber}`}
-                  style={{
-                    margin: "10px 0",
-                    padding: "12px",
-                    border: "2px solid #2196f3",
-                    borderRadius: "10px",
-                    background: "#e3f2fd",
-                    textAlign: "left"
-                  }}
-                >
-                  <div style={{ fontSize: "18px", fontWeight: "bold", marginBottom: "8px" }}>
-                    {currentQObj.text}
-                  </div>
-
-                  {currentQObj.image && (
-                    <img
-                      src={currentQObj.image}
-                      alt="Obrázok k otázke"
-                      style={{
-                        maxWidth: "100%",
-                        maxHeight: "200px",
-                        display: "block",
-                        margin: "8px auto",
-                        borderRadius: "6px"
-                      }}
-                    />
-                  )}
-
-                  <div style={{ fontSize: "14px", color: "#1b5e20", marginTop: "6px" }}>
-                    ✅ Správne odpovede:{" "}
-                    <strong>
-                      {correctList.length > 0
-                        ? correctList.join(" | ")
-                        : "Žiadna možnosť nie je správna"}
-                    </strong>
-                  </div>
-                </div>
-              )}
-
               <div
                 style={{
                   margin: "10px 0",
@@ -737,39 +655,152 @@ function QuizOrganizer({ goBack }) {
                   fontSize: "15px"
                 }}
               >
-                Odpovedalo: <strong>{answeredPlayers}</strong> z{" "}
+                Dokončili celý test: <strong>{completedPlayersCount}</strong> z{" "}
                 <strong>{players.length}</strong>
               </div>
 
               <button
-                onClick={nextQuestion}
-                disabled={changingQuestion}
-                style={{ fontSize: "16px", padding: "10px 20px" }}
+                onClick={finishTest}
+                disabled={finishing}
+                style={{
+                  fontSize: "16px",
+                  padding: "10px 20px",
+                  marginTop: "6px"
+                }}
               >
-                {changingQuestion
-                  ? "⏳ Vyhodnocujem..."
-                  : currentQuestionNumber >= totalQuestions
-                  ? "✅ Vyhodnotiť poslednú otázku"
-                  : "➡ Ďalšia otázka"}
+                {finishing ? "⏳ Ukončujem..." : "🏁 Ukončiť test"}
               </button>
-
-              {currentQuestionNumber >= totalQuestions && (
-                <>
-                  <br />
-                  <button
-                    onClick={finishTest}
-                    disabled={finishing}
-                    style={{
-                      fontSize: "16px",
-                      padding: "10px 20px",
-                      marginTop: "6px"
-                    }}
-                  >
-                    {finishing ? "⏳ Ukončujem..." : "🏁 Ukončiť test"}
-                  </button>
-                </>
-              )}
             </>
+          )}
+
+          {/* TEXTOVÉ ODPOVEDE NA OBODOVANIE (0 / 0,5 / 1) */}
+          {(testRunning || testFinished) && pendingTextSubmissions.length > 0 && (
+            <div
+              style={{
+                marginTop: "14px",
+                padding: "12px",
+                border: "2px solid #f59e0b",
+                borderRadius: "10px",
+                background: "#fffbeb",
+                textAlign: "left"
+              }}
+            >
+              <div
+                style={{
+                  fontWeight: "bold",
+                  fontSize: "16px",
+                  color: "#92400e",
+                  marginBottom: "8px"
+                }}
+              >
+                ✍️ Textové odpovede na vyhodnotenie ({pendingTextSubmissions.length}):
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "10px"
+                }}
+              >
+                {pendingTextSubmissions.map((item) => {
+                  const isBusy = gradingKey === item.key;
+                  return (
+                    <div
+                      key={item.key}
+                      style={{
+                        padding: "10px",
+                        border: "1px solid #fcd34d",
+                        borderRadius: "8px",
+                        background: "#ffffff"
+                      }}
+                    >
+                      <div style={{ fontSize: "14px", color: "#475569" }}>
+                        👤 <strong>{item.playerName}</strong> — Otázka č.{" "}
+                        {item.questionNumber}: <strong>{item.questionText}</strong>
+                      </div>
+
+                      {item.referenceAnswer && (
+                        <div
+                          style={{
+                            fontSize: "13px",
+                            color: "#15803d",
+                            marginTop: "3px"
+                          }}
+                        >
+                          Vzorová odpoveď: {item.referenceAnswer}
+                        </div>
+                      )}
+
+                      <div
+                        style={{
+                          margin: "8px 0",
+                          padding: "8px 10px",
+                          background: "#f8fafc",
+                          border: "1px solid #cbd5e1",
+                          borderRadius: "6px",
+                          fontSize: "16px",
+                          fontWeight: "600",
+                          color: "#0f172a"
+                        }}
+                      >
+                        „{item.studentText}“
+                      </div>
+
+                      <div style={{ display: "flex", gap: "8px" }}>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            gradeTextAnswer(item.playerId, item.qIndexKey, 0)
+                          }
+                          style={{
+                            flex: 1,
+                            backgroundColor: "#fee2e2",
+                            borderColor: "#dc2626",
+                            color: "#7f1d1d"
+                          }}
+                        >
+                          0 b.
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            gradeTextAnswer(item.playerId, item.qIndexKey, 0.5)
+                          }
+                          style={{
+                            flex: 1,
+                            backgroundColor: "#fef9c3",
+                            borderColor: "#ca8a04",
+                            color: "#713f12"
+                          }}
+                        >
+                          0,5 b.
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            gradeTextAnswer(item.playerId, item.qIndexKey, 1)
+                          }
+                          style={{
+                            flex: 1,
+                            backgroundColor: "#dcfce7",
+                            borderColor: "#16a34a",
+                            color: "#14532d"
+                          }}
+                        >
+                          1 b.
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           )}
 
           {/* TEST UKONČENÝ */}
@@ -909,17 +940,26 @@ function QuizOrganizer({ goBack }) {
                         justifyContent: "space-between",
                         alignItems: "center",
                         padding: "5px 10px",
-                        border: player.answered
+                        border: score.isFinishedPlayer
                           ? "1px solid #66bb6a"
-                          : "1px solid #ef5350",
+                          : "1px solid #90caf9",
                         borderRadius: "6px",
-                        background: player.answered ? "#c8e6c9" : "#ffcdd2",
+                        background: score.isFinishedPlayer ? "#c8e6c9" : "#e3f2fd",
                         fontSize: "15px",
                         lineHeight: "1.2"
                       }}
                     >
                       <strong>
-                        {index + 1}. {formatPlayerName(player.name)}
+                        {index + 1}. {formatPlayerName(player.name)}{" "}
+                        <span
+                          style={{
+                            fontWeight: "normal",
+                            fontSize: "13px",
+                            color: "#333"
+                          }}
+                        >
+                          ({score.answeredCount}/{score.total})
+                        </span>
                       </strong>
 
                       <span>
@@ -958,6 +998,7 @@ function QuizOrganizer({ goBack }) {
   // =========================================
 
   const imagesCount = parsedQuestions.filter((q) => Boolean(q.image)).length;
+  const textQuestionsCount = parsedQuestions.filter((q) => q.type === "text").length;
 
   return (
     <div className="app">
@@ -1019,7 +1060,8 @@ function QuizOrganizer({ goBack }) {
             }}
           >
             ✅ Načítaných otázok: <strong>{parsedQuestions.length}</strong> (z
-            toho s obrázkom: <strong>{imagesCount}</strong>)
+            toho s obrázkom: <strong>{imagesCount}</strong>, textových:{" "}
+            <strong>{textQuestionsCount}</strong>)
           </div>
         )}
 

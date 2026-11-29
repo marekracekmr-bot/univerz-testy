@@ -32,11 +32,14 @@ function resizeBase64Image(base64Src, maxWidth = 800, quality = 0.8) {
 
 /**
  * Formát zápisu vo Worde (.docx):
- * Každá otázka začína číslom a bodkou (napr. "1. Text otázky" alebo "1) Text otázky")
- * Pod ňou môže byť vložený obrázok
- * Pod otázkou sú možnosti odpovede
- * Správne odpovede sú označené hviezdičkou * (napr. "* Krojidlo") alebo hrubým písmom (Bold).
- * Môže byť označená 1 odpoveď, viacero odpovedí, alebo ŽIADNA (vtedy nedávaj * nikam).
+ * 1. Výberová otázka:
+ *    Začína číslom a bodkou (napr. "1. Text otázky" alebo "1) Text otázky")
+ *    Pod ňou môže byť vložený obrázok a možnosti odpovede.
+ *    Správne odpovede sú označené hviezdičkou * (napr. "* Krojidlo") alebo hrubým písmom (Bold).
+ *
+ * 2. Otvorená textová otázka:
+ *    Pred otázkou je hviezdička *, napr. "* 2. Popíš funkciu krojidla." alebo "2. * Popíš funkciu krojidla."
+ *    Žiak na ňu odpovedá napísaním textu a učiteľ ju oboduje (0 / 0,5 / 1 bod).
  */
 export async function parseDocxQuestions(file) {
   const arrayBuffer = await file.arrayBuffer();
@@ -75,24 +78,46 @@ export async function parseDocxQuestions(file) {
       continue;
     }
 
-    const questionMatch = rawText.match(/^(\d+)[\.\)]\s*(.+)$/);
+    // Rozpoznanie otázky:
+    // - "* 1. Text otázky" alebo "*1) Text otázky"
+    // - "1. * Text otázky" alebo "1) * Text otázky"
+    // - "1. Text otázky" (klasická výberová)
+    const starBeforeNumberMatch = rawText.match(/^\*+\s*(\d+)[\.\)]\s*(.+)$/);
+    const numberBeforeStarMatch = rawText.match(/^(\d+)[\.\)]\s*\*+\s*(.+)$/);
+    const normalQuestionMatch = rawText.match(/^(\d+)[\.\)]\s*(.+)$/);
 
-    if (questionMatch) {
+    if (starBeforeNumberMatch || numberBeforeStarMatch || normalQuestionMatch) {
       if (currentQuestion) {
         questions.push(currentQuestion);
       }
 
+      const isTextQuestion = Boolean(starBeforeNumberMatch || numberBeforeStarMatch);
+      const match = starBeforeNumberMatch || numberBeforeStarMatch || normalQuestionMatch;
+
       currentQuestion = {
-        questionNumber: Number(questionMatch[1]),
-        text: questionMatch[2].trim(),
+        questionNumber: Number(match[1]),
+        type: isTextQuestion ? "text" : "choice",
+        text: match[2].trim(),
         image: img ? img.getAttribute("src") : null,
         options: [],
-        correctIndices: []
+        correctIndices: [],
+        referenceAnswer: ""
       };
       continue;
     }
 
     if (currentQuestion) {
+      // Pri textovej otázke prípadný riadok pod otázkou uložíme ako vzorovú odpoveď pre učiteľa
+      if (currentQuestion.type === "text") {
+        const cleanHint = rawText.replace(/^\*+\s*/, "").trim();
+        if (cleanHint) {
+          currentQuestion.referenceAnswer = currentQuestion.referenceAnswer
+            ? `${currentQuestion.referenceAnswer} | ${cleanHint}`
+            : cleanHint;
+        }
+        continue;
+      }
+
       let optionText = rawText;
       let isCorrect = false;
 
@@ -133,14 +158,17 @@ export async function parseDocxQuestions(file) {
   const errors = [];
   questions.forEach((q, idx) => {
     const num = q.questionNumber || idx + 1;
-    if (q.options.length < 2) {
+    if (q.type !== "text" && q.options.length < 2) {
       errors.push(`Otázka č. ${num} ("${q.text}") má menej ako 2 možnosti.`);
+    }
+    if (q.type === "text" && !q.text) {
+      errors.push(`Textová otázka č. ${num} nemá zadaný text.`);
     }
   });
 
   if (questions.length === 0) {
     errors.push(
-      "V súbore sa nenašli žiadne otázky. Každá otázka musí začínať číslom a bodkou (napr. 1. Otázka)."
+      "V súbore sa nenašli žiadne otázky. Každá otázka musí začínať číslom a bodkou (napr. 1. Otázka, alebo * 1. Textová otázka)."
     );
   }
 

@@ -1,13 +1,31 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../supabase/supabaseClient";
 import { calculateQuestionPoints } from "./QuizOrganizer";
+
+function normalizeAnswersMap(raw) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw;
+  }
+  return {};
+}
 
 function QuizPlayer({ room, player, onLeave }) {
   const [currentRoom, setCurrentRoom] = useState(room);
   const [currentPlayer, setCurrentPlayer] = useState(player);
+
+  const initialAnswers = normalizeAnswersMap(player?.current_answer);
+  const [localAnswers, setLocalAnswers] = useState(initialAnswers);
+  const [questionIndex, setQuestionIndex] = useState(
+    Object.keys(initialAnswers).length
+  );
+
   const [checkedIndices, setCheckedIndices] = useState([]);
-  const [submittedIndices, setSubmittedIndices] = useState(null);
+  const [textAnswer, setTextAnswer] = useState("");
+  const [showingFeedback, setShowingFeedback] = useState(false);
+  const [lastFeedback, setLastFeedback] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const feedbackTimerRef = useRef(null);
 
   // =========================================
   // REALTIME + ZÁLOŽNÁ KONTROLA MIESTNOSTI A HRÁČA
@@ -42,7 +60,7 @@ function QuizPlayer({ room, player, onLeave }) {
     };
 
     checkState();
-    const interval = setInterval(checkState, 1000);
+    const interval = setInterval(checkState, 1500);
 
     const roomChannel = supabase
       .channel(`quiz-player-room-${roomId}`)
@@ -83,37 +101,78 @@ function QuizPlayer({ room, player, onLeave }) {
     };
   }, [currentRoom?.id, currentPlayer?.id]);
 
-  // Vynulovanie zaškrtnutých kvačiek pri prechode na ďalšiu otázku
+  // Vyčistenie časovača pri odchode z komponentu
   useEffect(() => {
-    setCheckedIndices([]);
-    setSubmittedIndices(null);
-  }, [currentRoom?.current_question]);
+    return () => {
+      if (feedbackTimerRef.current) {
+        clearTimeout(feedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Synchronizácia odpovedí (vrátane bodov, ktoré medzitým pridelil učiteľ)
+  useEffect(() => {
+    const dbMap = normalizeAnswersMap(currentPlayer?.current_answer);
+    const dbKeys = Object.keys(dbMap);
+    if (dbKeys.length === 0) return;
+
+    setLocalAnswers((prev) => {
+      const merged = { ...prev };
+      let changed = false;
+
+      for (const key of dbKeys) {
+        if (!merged[key]) {
+          merged[key] = dbMap[key];
+          changed = true;
+        } else if (dbMap[key]?.graded && !merged[key]?.graded) {
+          merged[key] = dbMap[key];
+          changed = true;
+        } else if (
+          dbMap[key]?.graded &&
+          Number(dbMap[key]?.points || 0) !== Number(merged[key]?.points || 0)
+        ) {
+          merged[key] = dbMap[key];
+          changed = true;
+        }
+      }
+
+      return changed ? merged : prev;
+    });
+
+    if (!showingFeedback && dbKeys.length > questionIndex) {
+      setQuestionIndex(dbKeys.length);
+    }
+  }, [currentPlayer?.current_answer, showingFeedback, questionIndex]);
 
   // =========================================
-  // VÝPOČET AKTUÁLNEJ OTÁZKY
+  // OTÁZKY A AKTUÁLNA OTÁZKA TOHTO ŽIAKA
   // =========================================
 
-  const currentQuestionNumber = Number(currentRoom?.current_question || 0);
-  const totalQuestions = Number(currentRoom?.total_questions || 0);
   const questions = Array.isArray(currentRoom?.question_data)
     ? currentRoom.question_data
     : [];
+  const totalQuestions =
+    questions.length || Number(currentRoom?.total_questions || 0);
   const currentQ =
-    currentQuestionNumber > 0 ? questions[currentQuestionNumber - 1] : null;
+    questionIndex >= 0 && questionIndex < questions.length
+      ? questions[questionIndex]
+      : null;
 
   // =========================================
   // INDIVIDUÁLNE ROZHÁDZANIE ODPOVEDÍ PRE TOHTO ŽIAKA
   // =========================================
 
   const shuffledPlayerOptions = useMemo(() => {
-    if (!currentQ || !Array.isArray(currentQ.options)) return [];
+    if (!currentQ || currentQ.type === "text" || !Array.isArray(currentQ.options)) {
+      return [];
+    }
 
     const items = currentQ.options.map((text, originalIndex) => ({
       text,
       originalIndex
     }));
 
-    const seedStr = `${currentPlayer?.id || ""}-q-${currentQuestionNumber}`;
+    const seedStr = `${currentPlayer?.id || ""}-q-${questionIndex}`;
     let hash = 2166136261;
     for (let i = 0; i < seedStr.length; i++) {
       hash ^= seedStr.charCodeAt(i);
@@ -133,7 +192,7 @@ function QuizPlayer({ room, player, onLeave }) {
     }
 
     return items;
-  }, [currentQ, currentPlayer?.id, currentQuestionNumber]);
+  }, [currentQ, currentPlayer?.id, questionIndex]);
 
   // =========================================
   // ZAŠKRTÁVANIE / ODŠKRTÁVANIE KVAČKY
@@ -142,8 +201,7 @@ function QuizPlayer({ room, player, onLeave }) {
   function toggleOption(originalOptionIndex) {
     if (
       submitting ||
-      currentPlayer?.answered ||
-      submittedIndices !== null ||
+      showingFeedback ||
       currentRoom?.status !== "running"
     ) {
       return;
@@ -157,29 +215,108 @@ function QuizPlayer({ room, player, onLeave }) {
   }
 
   // =========================================
-  // ODOSLANIE ODPOVEDE DO DATABÁZY
+  // ODOSLANIE ODPOVEDE + 2 SEKUNDY SPÄTNÁ VÄZBA + PRECHOD ĎALEJ
   // =========================================
 
   async function handleSubmitAnswer() {
     if (
       submitting ||
-      currentPlayer?.answered ||
-      submittedIndices !== null ||
-      currentRoom?.status !== "running"
+      showingFeedback ||
+      currentRoom?.status !== "running" ||
+      !currentQ
     ) {
       return;
     }
 
-    const finalSelection = [...checkedIndices];
-    setSubmittedIndices(finalSelection);
+    const isTextQuestion = currentQ.type === "text";
+
+    if (isTextQuestion && !textAnswer.trim()) {
+      return;
+    }
+
     setSubmitting(true);
+
+    // Pred odoslaním si načítame najčerstvejšie dáta hráča, aby sme neprepísali body z učiteľovho hodnotenia
+    const { data: freshPlayer } = await supabase
+      .from("quiz_players")
+      .select("*")
+      .eq("id", currentPlayer.id)
+      .maybeSingle();
+
+    const existingMap = normalizeAnswersMap(
+      freshPlayer?.current_answer ?? currentPlayer?.current_answer
+    );
+
+    let newAnswerEntry;
+    let feedbackPayload;
+
+    if (isTextQuestion) {
+      const cleanedText = textAnswer.trim();
+      newAnswerEntry = {
+        type: "text",
+        text: cleanedText,
+        points: 0,
+        graded: false
+      };
+      feedbackPayload = {
+        type: "text",
+        submittedText: cleanedText
+      };
+    } else {
+      const chosenIndices = [...checkedIndices];
+      const correctIndices = Array.isArray(currentQ.correctIndices)
+        ? currentQ.correctIndices.map(Number)
+        : [];
+      const earnedPoints = calculateQuestionPoints(chosenIndices, correctIndices);
+
+      newAnswerEntry = {
+        type: "choice",
+        selected: chosenIndices,
+        points: earnedPoints,
+        graded: true
+      };
+      feedbackPayload = {
+        type: "choice",
+        chosenIndices,
+        correctIndices,
+        earnedPoints
+      };
+    }
+
+    const mergedAnswers = {
+      ...existingMap,
+      ...localAnswers,
+      [String(questionIndex)]: newAnswerEntry
+    };
+
+    // Zachováme prípadné už obodované položky zo servera
+    for (const key of Object.keys(existingMap)) {
+      if (existingMap[key]?.graded) {
+        mergedAnswers[key] = existingMap[key];
+      }
+    }
+
+    const totalScore =
+      Math.round(
+        Object.values(mergedAnswers).reduce(
+          (sum, item) => sum + Number(item?.points || 0),
+          0
+        ) * 100
+      ) / 100;
+
+    const allDone = Object.keys(mergedAnswers).length >= totalQuestions;
+
+    setLocalAnswers(mergedAnswers);
+    setLastFeedback(feedbackPayload);
+    setShowingFeedback(true);
 
     try {
       const { data, error } = await supabase
         .from("quiz_players")
         .update({
-          current_answer: finalSelection,
-          answered: true
+          current_answer: mergedAnswers,
+          score: totalScore,
+          answered: allDone
         })
         .eq("id", currentPlayer.id)
         .select()
@@ -193,6 +330,14 @@ function QuizPlayer({ room, player, onLeave }) {
     } finally {
       setSubmitting(false);
     }
+
+    feedbackTimerRef.current = setTimeout(() => {
+      setShowingFeedback(false);
+      setLastFeedback(null);
+      setCheckedIndices([]);
+      setTextAnswer("");
+      setQuestionIndex((prev) => prev + 1);
+    }, 2000);
   }
 
   // =========================================
@@ -216,6 +361,23 @@ function QuizPlayer({ room, player, onLeave }) {
 
   const testRunning = currentRoom?.status === "running";
   const testFinished = currentRoom?.status === "finished";
+
+  const effectiveAnswers = {
+    ...localAnswers,
+    ...normalizeAnswersMap(currentPlayer?.current_answer)
+  };
+
+  const liveScore =
+    Math.round(
+      Object.values(effectiveAnswers).reduce(
+        (sum, item) => sum + Number(item?.points || 0),
+        0
+      ) * 100
+    ) / 100;
+
+  const ungradedCount = Object.values(effectiveAnswers).filter(
+    (item) => item?.type === "text" && !item?.graded
+  ).length;
 
   // =========================================
   // 1. ČAKÁREŇ
@@ -242,27 +404,71 @@ function QuizPlayer({ room, player, onLeave }) {
   }
 
   // =========================================
-  // 2. PREBIEHAJÚCI TEST
+  // 2. ŽIAK UŽ DOKONČIL VŠETKY OTÁZKY (ČAKÁ NA UKONČENIE UČITEĽOM)
+  // =========================================
+
+  if (testRunning && !showingFeedback && questionIndex >= totalQuestions) {
+    return (
+      <div className="app">
+        <div className="top-bar">
+          <span>
+            👤 <strong>{currentPlayer?.name}</strong>
+          </span>
+          <span>
+            Hotovo:{" "}
+            <strong>
+              {totalQuestions} / {totalQuestions}
+            </strong>
+          </span>
+          <span>
+            ✅ <strong>{formatPoints(liveScore)}</strong>
+          </span>
+        </div>
+
+        <div className="card">
+          <h2>✅ Odpovedal si na všetky otázky!</h2>
+          <p>
+            Aktuálne započítané body:{" "}
+            <strong>
+              {formatPoints(liveScore)} / {totalQuestions}
+            </strong>
+          </p>
+          {ungradedCount > 0 && (
+            <p style={{ color: "#b45309", fontWeight: "600" }}>
+              ✍️ Čaká sa ešte na obodovanie textových odpovedí učiteľom ({ungradedCount}).
+            </p>
+          )}
+          <p style={{ color: "#475569" }}>
+            ⏳ Počkaj, kým učiteľ ukončí test pre celú triedu...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================
+  // 3. PREBIEHAJÚCI TEST – AKTUÁLNA OTÁZKA ŽIAKA
   // =========================================
 
   if (testRunning && currentQ) {
-    const hasAnswered =
-      currentPlayer?.answered || submittedIndices !== null;
+    const isTextQuestion = currentQ.type === "text";
 
     const chosenIndices =
-      submittedIndices !== null
-        ? submittedIndices
-        : Array.isArray(currentPlayer?.current_answer)
-        ? currentPlayer.current_answer.map(Number)
+      showingFeedback && lastFeedback?.type === "choice"
+        ? lastFeedback.chosenIndices
+        : checkedIndices;
+
+    const correctIndices =
+      showingFeedback && lastFeedback?.type === "choice"
+        ? lastFeedback.correctIndices
+        : Array.isArray(currentQ.correctIndices)
+        ? currentQ.correctIndices.map(Number)
         : [];
 
-    const correctIndices = Array.isArray(currentQ.correctIndices)
-      ? currentQ.correctIndices.map(Number)
-      : [];
-
-    const earnedPoints = hasAnswered
-      ? calculateQuestionPoints(chosenIndices, correctIndices)
-      : 0;
+    const earnedPoints =
+      showingFeedback && lastFeedback?.type === "choice"
+        ? lastFeedback.earnedPoints
+        : 0;
 
     return (
       <div className="app">
@@ -273,22 +479,24 @@ function QuizPlayer({ room, player, onLeave }) {
           <span>
             Otázka{" "}
             <strong>
-              {currentQuestionNumber} / {totalQuestions}
+              {questionIndex + 1} / {totalQuestions}
             </strong>
           </span>
           <span>
-            ✅ <strong>{formatPoints(currentPlayer?.score ?? 0)}</strong>
+            ✅ <strong>{formatPoints(liveScore)}</strong>
           </span>
         </div>
 
         <div
-          key={`player-q-${currentQuestionNumber}`}
+          key={`player-q-${questionIndex}`}
           className="card question-card"
         >
           <h2 className="question-text">{currentQ.text}</h2>
 
           <p className="multi-hint">
-            Zaškrtni všetky správne odpovede (môže byť jedna, viacero, alebo žiadna):
+            {isTextQuestion
+              ? "Napíš svoju odpoveď textom (oboduje ju učiteľ):"
+              : "Zaškrtni všetky správne odpovede (môže byť jedna, viacero, alebo žiadna):"}
           </p>
 
           {currentQ.image && (
@@ -299,56 +507,79 @@ function QuizPlayer({ room, player, onLeave }) {
             />
           )}
 
-          <div className="options-list">
-            {shuffledPlayerOptions.map((item) => {
-              const isChecked = hasAnswered
-                ? chosenIndices.includes(item.originalIndex)
-                : checkedIndices.includes(item.originalIndex);
+          {isTextQuestion ? (
+            <div>
+              <textarea
+                rows={4}
+                value={textAnswer}
+                onChange={(e) => setTextAnswer(e.target.value)}
+                disabled={showingFeedback || submitting}
+                placeholder="Sem napíš svoju odpoveď..."
+                style={{
+                  width: "100%",
+                  padding: "12px",
+                  fontSize: "17px",
+                  fontFamily: "inherit",
+                  borderRadius: "10px",
+                  border: "2px solid #94a3b8",
+                  backgroundColor: showingFeedback ? "#f1f5f9" : "#ffffff",
+                  color: "#0f172a",
+                  resize: "vertical"
+                }}
+              />
+            </div>
+          ) : (
+            <div className="options-list">
+              {shuffledPlayerOptions.map((item) => {
+                const isChecked = showingFeedback
+                  ? chosenIndices.includes(item.originalIndex)
+                  : checkedIndices.includes(item.originalIndex);
 
-              const isActuallyCorrect = correctIndices.includes(
-                item.originalIndex
-              );
+                const isActuallyCorrect = correctIndices.includes(
+                  item.originalIndex
+                );
 
-              let btnClass = "option-btn";
+                let btnClass = "option-btn";
 
-              if (!hasAnswered && isChecked) {
-                btnClass += " option-selected";
-              }
-
-              if (hasAnswered) {
-                if (isActuallyCorrect && isChecked) {
-                  btnClass += " option-correct";
-                } else if (!isActuallyCorrect && isChecked) {
-                  btnClass += " option-wrong";
-                } else if (isActuallyCorrect && !isChecked) {
-                  btnClass += " option-missed";
-                } else {
-                  btnClass += " option-disabled";
+                if (!showingFeedback && isChecked) {
+                  btnClass += " option-selected";
                 }
-              }
 
-              return (
-                <button
-                  type="button"
-                  key={item.originalIndex}
-                  className={btnClass}
-                  disabled={hasAnswered}
-                  onClick={() => toggleOption(item.originalIndex)}
-                >
-                  <span className="option-checkbox">
-                    {isChecked ? "☑" : "☐"}
-                  </span>
-                  <span className="option-label">{item.text}</span>
-                </button>
-              );
-            })}
-          </div>
+                if (showingFeedback) {
+                  if (isActuallyCorrect && isChecked) {
+                    btnClass += " option-correct";
+                  } else if (!isActuallyCorrect && isChecked) {
+                    btnClass += " option-wrong";
+                  } else if (isActuallyCorrect && !isChecked) {
+                    btnClass += " option-missed";
+                  } else {
+                    btnClass += " option-disabled";
+                  }
+                }
 
-          {!hasAnswered && (
+                return (
+                  <button
+                    type="button"
+                    key={item.originalIndex}
+                    className={btnClass}
+                    disabled={showingFeedback || submitting}
+                    onClick={() => toggleOption(item.originalIndex)}
+                  >
+                    <span className="option-checkbox">
+                      {isChecked ? "☑" : "☐"}
+                    </span>
+                    <span className="option-label">{item.text}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {!showingFeedback && (
             <button
               type="button"
               onClick={handleSubmitAnswer}
-              disabled={submitting}
+              disabled={submitting || (isTextQuestion && !textAnswer.trim())}
               className="primary-btn"
               style={{ marginTop: "18px" }}
             >
@@ -356,7 +587,16 @@ function QuizPlayer({ room, player, onLeave }) {
             </button>
           )}
 
-          {hasAnswered && (
+          {showingFeedback && lastFeedback?.type === "text" && (
+            <div className="feedback-banner feedback-ok">
+              <strong>✅ Odpoveď bola odoslaná učiteľovi!</strong>
+              <div style={{ marginTop: "6px", fontSize: "14px" }}>
+                Tvoja odpoveď: <em>„{lastFeedback.submittedText}“</em>
+              </div>
+            </div>
+          )}
+
+          {showingFeedback && lastFeedback?.type !== "text" && (
             <div
               className={`feedback-banner ${
                 earnedPoints === 1
@@ -386,10 +626,6 @@ function QuizPlayer({ room, player, onLeave }) {
                     : "Nezaškrtnúť žiadnu možnosť"}
                 </strong>
               </div>
-
-              <div style={{ marginTop: "8px", fontSize: "14px" }}>
-                ⏳ Čakaj na ďalšiu otázku...
-              </div>
             </div>
           )}
         </div>
@@ -398,11 +634,12 @@ function QuizPlayer({ room, player, onLeave }) {
   }
 
   // =========================================
-  // 3. KONIEC TESTU – VYHODNOTENIE
+  // 4. KONIEC TESTU – VYHODNOTENIE
   // =========================================
 
   if (testFinished) {
-    const score = Math.round(Number(currentPlayer?.score || 0) * 100) / 100;
+    const score =
+      Math.round(Number(currentPlayer?.score ?? liveScore) * 100) / 100;
     const percentage =
       totalQuestions > 0 ? Math.round((score / totalQuestions) * 100) : 0;
 
@@ -429,6 +666,12 @@ function QuizPlayer({ room, player, onLeave }) {
           >
             {percentage} %
           </div>
+
+          {ungradedCount > 0 && (
+            <p style={{ color: "#b45309", fontSize: "14px" }}>
+              Poznámka: Učiteľ ešte neobodoval {ungradedCount} textovú odpoveď.
+            </p>
+          )}
         </div>
 
         <button onClick={onLeave}>⬅ Späť na úvod</button>
