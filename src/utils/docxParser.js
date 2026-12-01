@@ -34,12 +34,12 @@ function resizeBase64Image(base64Src, maxWidth = 800, quality = 0.8) {
  * Formát zápisu vo Worde (.docx):
  * 1. Výberová otázka:
  *    Začína číslom a bodkou (napr. "1. Text otázky" alebo "1) Text otázky")
- *    Pod ňou môže byť vložený obrázok a možnosti odpovede.
+ *    Pod ňou sú uvedené možnosti odpovede (2 a viac riadkov) a prípadne obrázok.
  *    Správne odpovede sú označené hviezdičkou * (napr. "* Krojidlo") alebo hrubým písmom (Bold).
  *
- * 2. Otvorená textová otázka:
- *    Pred otázkou je hviezdička *, napr. "* 2. Popíš funkciu krojidla." alebo "2. * Popíš funkciu krojidla."
- *    Žiak na ňu odpovedá napísaním textu a učiteľ ju oboduje (0 / 0,5 / 1 bod).
+ * 2. Otvorená textová otázka (dopisovanie odpovede žiakom):
+ *    - Buď pod otázkou vo Worde nie sú žiadne možnosti odpovede (iba samotná otázka a prípadne obrázok),
+ *    - alebo je pred otázkou hviezdička * (napr. "* 2. Popíš funkciu krojidla."), vtedy sa riadok pod ňou uloží ako vzorová odpoveď pre učiteľa.
  */
 export async function parseDocxQuestions(file) {
   const arrayBuffer = await file.arrayBuffer();
@@ -78,10 +78,6 @@ export async function parseDocxQuestions(file) {
       continue;
     }
 
-    // Rozpoznanie otázky:
-    // - "* 1. Text otázky" alebo "*1) Text otázky"
-    // - "1. * Text otázky" alebo "1) * Text otázky"
-    // - "1. Text otázky" (klasická výberová)
     const starBeforeNumberMatch = rawText.match(/^\*+\s*(\d+)[\.\)]\s*(.+)$/);
     const numberBeforeStarMatch = rawText.match(/^(\d+)[\.\)]\s*\*+\s*(.+)$/);
     const normalQuestionMatch = rawText.match(/^(\d+)[\.\)]\s*(.+)$/);
@@ -91,12 +87,16 @@ export async function parseDocxQuestions(file) {
         questions.push(currentQuestion);
       }
 
-      const isTextQuestion = Boolean(starBeforeNumberMatch || numberBeforeStarMatch);
-      const match = starBeforeNumberMatch || numberBeforeStarMatch || normalQuestionMatch;
+      const explicitTextQuestion = Boolean(
+        starBeforeNumberMatch || numberBeforeStarMatch
+      );
+      const match =
+        starBeforeNumberMatch || numberBeforeStarMatch || normalQuestionMatch;
 
       currentQuestion = {
         questionNumber: Number(match[1]),
-        type: isTextQuestion ? "text" : "choice",
+        explicitText: explicitTextQuestion,
+        type: explicitTextQuestion ? "text" : "choice",
         text: match[2].trim(),
         image: img ? img.getAttribute("src") : null,
         options: [],
@@ -107,8 +107,7 @@ export async function parseDocxQuestions(file) {
     }
 
     if (currentQuestion) {
-      // Pri textovej otázke prípadný riadok pod otázkou uložíme ako vzorovú odpoveď pre učiteľa
-      if (currentQuestion.type === "text") {
+      if (currentQuestion.explicitText) {
         const cleanHint = rawText.replace(/^\*+\s*/, "").trim();
         if (cleanHint) {
           currentQuestion.referenceAnswer = currentQuestion.referenceAnswer
@@ -155,11 +154,21 @@ export async function parseDocxQuestions(file) {
     questions.push(currentQuestion);
   }
 
+  // Ak otázka nemá pod sebou žiadne možnosti odpovede, automaticky sa prepne na otvorenú textovú otázku
   const errors = [];
   questions.forEach((q, idx) => {
     const num = q.questionNumber || idx + 1;
+
+    if (!q.explicitText && q.options.length === 0) {
+      q.type = "text";
+    }
+
+    delete q.explicitText;
+
     if (q.type !== "text" && q.options.length < 2) {
-      errors.push(`Otázka č. ${num} ("${q.text}") má menej ako 2 možnosti.`);
+      errors.push(
+        `Otázka č. ${num} ("${q.text}") má len 1 možnosť. Pre výberovú otázku zadaj aspoň 2 možnosti, alebo ich vymaž pre textovú odpoveď.`
+      );
     }
     if (q.type === "text" && !q.text) {
       errors.push(`Textová otázka č. ${num} nemá zadaný text.`);
@@ -168,7 +177,7 @@ export async function parseDocxQuestions(file) {
 
   if (questions.length === 0) {
     errors.push(
-      "V súbore sa nenašli žiadne otázky. Každá otázka musí začínať číslom a bodkou (napr. 1. Otázka, alebo * 1. Textová otázka)."
+      "V súbore sa nenašli žiadne otázky. Každá otázka musí začínať číslom a bodkou (napr. 1. Otázka)."
     );
   }
 
