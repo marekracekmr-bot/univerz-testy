@@ -2,6 +2,27 @@ import { useEffect, useRef, useState } from "react";
 import { supabase } from "../supabase/supabaseClient";
 import { parseDocxQuestions } from "../utils/docxParser";
 
+const ORGANIZER_SESSION_KEY = "skolsky_test_organizer_session";
+
+function saveOrganizerSession(roomId, roomCode, role) {
+  try {
+    localStorage.setItem(
+      ORGANIZER_SESSION_KEY,
+      JSON.stringify({ roomId, roomCode, role })
+    );
+  } catch {
+    // ignorujeme chybu úložiska
+  }
+}
+
+function clearOrganizerSession() {
+  try {
+    localStorage.removeItem(ORGANIZER_SESSION_KEY);
+  } catch {
+    // ignorujeme chybu úložiska
+  }
+}
+
 // Pomocná funkcia na spravodlivý výpočet bodov za jednu výberovú otázku (0 až 1 bod)
 export function calculateQuestionPoints(selectedIndices, correctIndices) {
   const selected = Array.isArray(selectedIndices)
@@ -11,12 +32,10 @@ export function calculateQuestionPoints(selectedIndices, correctIndices) {
     ? correctIndices.map(Number)
     : [];
 
-  // Prípad 1: Nie je správna žiadna možnosť
   if (correct.length === 0) {
     return selected.length === 0 ? 1 : 0;
   }
 
-  // Prípad 2: Je správna 1 alebo viac možností
   let hits = 0;
   let falsePositives = 0;
 
@@ -41,7 +60,6 @@ function normalizeAnswersMap(raw) {
 }
 
 function QuizOrganizer({ goBack }) {
-  // "create" (notebook - vytvorenie + tabuľa pre žiakov) | "grader" (mobil - opravovanie textových odpovedí)
   const [entryTab, setEntryTab] = useState("create");
   const [deviceRole, setDeviceRole] = useState("board"); // "board" | "grader"
 
@@ -59,12 +77,63 @@ function QuizOrganizer({ goBack }) {
   const [players, setPlayers] = useState([]);
 
   const [loading, setLoading] = useState(false);
+  const [restoring, setRestoring] = useState(true);
   const [starting, setStarting] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [gradingKey, setGradingKey] = useState(null);
   const [error, setError] = useState("");
 
   const localQuestionsRef = useRef([]);
+
+  // =========================================
+  // OBNOVENIE BEŽIACEHO TESTU PO REŠTARTE PC / REFRESHI
+  // =========================================
+
+  useEffect(() => {
+    let isMounted = true;
+
+    async function restoreOrganizerRoom() {
+      try {
+        const raw = localStorage.getItem(ORGANIZER_SESSION_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.roomId) {
+            const { data: roomData } = await supabase
+              .from("quiz_rooms")
+              .select("*")
+              .eq("id", parsed.roomId)
+              .maybeSingle();
+
+            if (!isMounted) return;
+
+            if (roomData && roomData.status !== "finished") {
+              if (Array.isArray(roomData.question_data)) {
+                localQuestionsRef.current = roomData.question_data;
+              }
+              setDeviceRole(parsed.role || "board");
+              setRoomCode(roomData.room_code);
+              setRoomId(roomData.id);
+              setRoom(roomData);
+              setRestoring(false);
+              return;
+            } else {
+              clearOrganizerSession();
+            }
+          }
+        }
+      } catch {
+        clearOrganizerSession();
+      } finally {
+        if (isMounted) setRestoring(false);
+      }
+    }
+
+    restoreOrganizerRoom();
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
 
   // =========================================
   // NÁHODNÉ PREMIEŠANIE POLA (FISHER-YATES)
@@ -176,6 +245,9 @@ function QuizOrganizer({ goBack }) {
       if (Array.isArray(data.question_data) && data.question_data.length > 0) {
         localQuestionsRef.current = data.question_data;
       }
+      if (data.status === "finished") {
+        clearOrganizerSession();
+      }
       setRoom((prev) => ({
         ...(prev || {}),
         ...data,
@@ -245,6 +317,9 @@ function QuizOrganizer({ goBack }) {
           filter: `id=eq.${roomId}`
         },
         (payload) => {
+          if (payload.new?.status === "finished") {
+            clearOrganizerSession();
+          }
           setRoom((prev) => {
             const incomingQuestions = payload.new?.question_data;
             const safeQuestions =
@@ -264,7 +339,8 @@ function QuizOrganizer({ goBack }) {
 
     const fallbackInterval = setInterval(() => {
       loadPlayers(roomId);
-    }, 1500);
+      loadRoom(roomId);
+    }, 2000);
 
     return () => {
       clearInterval(fallbackInterval);
@@ -349,6 +425,7 @@ function QuizOrganizer({ goBack }) {
 
       if (insertError) throw insertError;
 
+      saveOrganizerSession(data.id, data.room_code, "board");
       setDeviceRole("board");
       setRoomCode(data.room_code);
       setRoomId(data.id);
@@ -366,11 +443,11 @@ function QuizOrganizer({ goBack }) {
   }
 
   // =========================================
-  // 1B. PRIPOJENIE MOBILOM NA OPRAVOVANIE TEXTOVÝCH OTÁZOK
+  // 1B. PRIPOJENIE K EXISTUJÚCEMU TESTU (MOBIL / PO REŠTARTE)
   // =========================================
 
-  async function connectMobileGrader(e) {
-    e.preventDefault();
+  async function connectMobileGrader(e, targetRole = "grader") {
+    if (e) e.preventDefault();
     setError("");
 
     const cleanCode = joinRoomCodeInput.trim().toUpperCase();
@@ -416,12 +493,16 @@ function QuizOrganizer({ goBack }) {
         localQuestionsRef.current = roomData.question_data;
       }
 
-      setDeviceRole("grader");
+      if (roomData.status !== "finished") {
+        saveOrganizerSession(roomData.id, roomData.room_code, targetRole);
+      }
+
+      setDeviceRole(targetRole);
       setRoomCode(roomData.room_code);
       setRoomId(roomData.id);
       setRoom(roomData);
     } catch (err) {
-      console.error("Chyba pri pripojení mobilu:", err);
+      console.error("Chyba pri pripojení k testu:", err);
       setError("Nepodarilo sa pripojiť k testu. " + (err?.message || ""));
     } finally {
       setLoading(false);
@@ -562,6 +643,8 @@ function QuizOrganizer({ goBack }) {
 
       if (updateError) throw updateError;
 
+      clearOrganizerSession();
+
       setRoom((prev) => ({
         ...(prev || {}),
         ...data,
@@ -576,6 +659,13 @@ function QuizOrganizer({ goBack }) {
     } finally {
       setFinishing(false);
     }
+  }
+
+  function handleExitOrganizer() {
+    if (room?.status === "finished") {
+      clearOrganizerSession();
+    }
+    goBack();
   }
 
   // =========================================
@@ -676,6 +766,14 @@ function QuizOrganizer({ goBack }) {
       ? formatPlayerName(leaderPlayer.name)
       : "—";
 
+  if (restoring) {
+    return (
+      <div className="app">
+        <h2>⏳ Obnovujem reláciu organizátora...</h2>
+      </div>
+    );
+  }
+
   // =========================================
   // OBRAZOVKA 2A: MOBILNÝ REŽIM (OPRAVOVANIE TEXTOVÝCH OTÁZOK)
   // =========================================
@@ -720,6 +818,20 @@ function QuizOrganizer({ goBack }) {
             Dokončili celý test: <strong>{completedPlayersCount}</strong> z{" "}
             <strong>{players.length}</strong>
           </div>
+
+          {testRunning && (
+            <button
+              onClick={finishTest}
+              disabled={finishing}
+              style={{
+                fontSize: "15px",
+                padding: "8px 16px",
+                marginBottom: "8px"
+              }}
+            >
+              {finishing ? "⏳ Ukončujem..." : "🏁 Ukončiť test"}
+            </button>
+          )}
 
           <hr />
 
@@ -875,14 +987,13 @@ function QuizOrganizer({ goBack }) {
           )}
         </div>
 
-        <button onClick={goBack}>⬅ Späť</button>
+        <button onClick={handleExitOrganizer}>⬅ Späť</button>
       </div>
     );
   }
 
   // =========================================
   // OBRAZOVKA 2B: NOTEBOOK / MONITOR PRE ŽIAKOV
-  // (Čakáreň s kódom -> po spustení čistá tabuľa výsledkov bez textových odpovedí)
   // =========================================
 
   if (roomCode && deviceRole === "board") {
@@ -901,7 +1012,6 @@ function QuizOrganizer({ goBack }) {
             background: "#fff"
           }}
         >
-          {/* HORNÝ BANNER: V čakárni kód testu, počas testu kto vedie */}
           {!testRunning && !testFinished ? (
             <>
               <p style={{ margin: "4px 0" }}>Kód testu pre žiakov (aj pre mobil):</p>
@@ -938,7 +1048,6 @@ function QuizOrganizer({ goBack }) {
 
           <hr />
 
-          {/* ČAKÁREŇ */}
           {!testRunning && !testFinished && (
             <>
               <p style={{ margin: "4px 0" }}>
@@ -1003,7 +1112,6 @@ function QuizOrganizer({ goBack }) {
             </>
           )}
 
-          {/* PRIEBEH TESTU (ČISTÝ PREHĽAD PRE ŽIAKOV BEZ TEXTOVÝCH ODPOVEDÍ) */}
           {testRunning && (
             <>
               <div
@@ -1092,7 +1200,6 @@ function QuizOrganizer({ goBack }) {
             </>
           )}
 
-          {/* TEST UKONČENÝ */}
           {testFinished && (
             <>
               <h2>🏁 Test je ukončený</h2>
@@ -1152,13 +1259,13 @@ function QuizOrganizer({ goBack }) {
           )}
         </div>
 
-        <button onClick={goBack}>⬅ Späť</button>
+        <button onClick={handleExitOrganizer}>⬅ Späť</button>
       </div>
     );
   }
 
   // =========================================
-  // OBRAZOVKA 1: VÝBER REŽIMU (VYTVORIŤ TEST NA NOTEBOOKU vs. PRIPOJIŤ SA MOBILOM)
+  // OBRAZOVKA 1: VÝBER REŽIMU
   // =========================================
 
   const imagesCount = parsedQuestions.filter((q) => Boolean(q.image)).length;
@@ -1206,13 +1313,13 @@ function QuizOrganizer({ goBack }) {
             borderColor: entryTab === "grader" ? "#2563eb" : "#94a3b8"
           }}
         >
-          📱 Opravovať (Mobil)
+          📱 Opravovať / Pripojiť sa
         </button>
       </div>
 
       {entryTab === "grader" ? (
         <form
-          onSubmit={connectMobileGrader}
+          onSubmit={(e) => connectMobileGrader(e, "grader")}
           style={{
             margin: "15px auto",
             padding: "20px",
@@ -1223,7 +1330,7 @@ function QuizOrganizer({ goBack }) {
           }}
         >
           <p style={{ marginTop: 0, color: "#475569" }}>
-            Zadaj kód testu z obrazovky a heslo organizátora na opravovanie textových otázok:
+            Zadaj kód testu a heslo organizátora pre pripojenie k bežiacemu testu:
           </p>
 
           <p>
@@ -1260,17 +1367,38 @@ function QuizOrganizer({ goBack }) {
             <p style={{ color: "red", fontWeight: "bold" }}>{error}</p>
           )}
 
-          <button
-            type="submit"
-            disabled={loading}
+          <div
             style={{
-              fontSize: "18px",
-              padding: "12px 24px",
+              display: "flex",
+              gap: "8px",
+              flexWrap: "wrap",
+              justifyContent: "center",
               marginTop: "18px"
             }}
           >
-            {loading ? "⏳ Pripájam..." : "✍️ Otvoriť opravovanie"}
-          </button>
+            <button
+              type="submit"
+              disabled={loading}
+              style={{
+                fontSize: "16px",
+                padding: "12px 18px"
+              }}
+            >
+              {loading ? "⏳ Pripájam..." : "✍️ Opravovať (Mobil)"}
+            </button>
+
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => connectMobileGrader(null, "board")}
+              style={{
+                fontSize: "16px",
+                padding: "12px 18px"
+              }}
+            >
+              📺 Otvoriť tabuľu (Notebook)
+            </button>
+          </div>
         </form>
       ) : (
         <div
@@ -1393,7 +1521,7 @@ function QuizOrganizer({ goBack }) {
         </div>
       )}
 
-      <button onClick={goBack}>⬅ Späť</button>
+      <button onClick={handleExitOrganizer}>⬅ Späť</button>
     </div>
   );
 }
