@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../supabase/supabaseClient";
 import { calculateQuestionPoints } from "./QuizOrganizer";
 
+const SESSION_STORAGE_KEY = "skolsky_test_active_session";
+
 function normalizeAnswersMap(raw) {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     return raw;
@@ -43,7 +45,7 @@ function QuizPlayer({ room, player, onLeave }) {
   const feedbackTimerRef = useRef(null);
 
   // =========================================
-  // REALTIME + ZÁLOŽNÁ KONTROLA MIESTNOSTI A HRÁČA
+  // REALTIME + ZÁLOŽNÁ KONTROLA + OBNOVA PO PREBUDENÍ DISPLEJA
   // =========================================
 
   useEffect(() => {
@@ -61,6 +63,13 @@ function QuizPlayer({ room, player, onLeave }) {
 
       if (roomData) {
         setCurrentRoom(roomData);
+        if (roomData.status === "finished") {
+          try {
+            localStorage.removeItem(SESSION_STORAGE_KEY);
+          } catch {
+            // ignorujeme
+          }
+        }
       }
 
       const { data: playerData } = await supabase
@@ -74,8 +83,16 @@ function QuizPlayer({ room, player, onLeave }) {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        checkState();
+      }
+    };
+
     checkState();
     const interval = setInterval(checkState, 1500);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("online", checkState);
 
     const roomChannel = supabase
       .channel(`quiz-player-room-${roomId}`)
@@ -111,6 +128,8 @@ function QuizPlayer({ room, player, onLeave }) {
 
     return () => {
       clearInterval(interval);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("online", checkState);
       supabase.removeChannel(roomChannel);
       supabase.removeChannel(playerChannel);
     };
