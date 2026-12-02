@@ -30,17 +30,6 @@ function resizeBase64Image(base64Src, maxWidth = 800, quality = 0.8) {
   });
 }
 
-/**
- * Formát zápisu vo Worde (.docx):
- * 1. Výberová otázka:
- *    Začína číslom a bodkou (napr. "1. Text otázky" alebo "1) Text otázky")
- *    Pod ňou sú uvedené možnosti odpovede (2 a viac riadkov) a prípadne obrázok.
- *    Správne odpovede sú označené hviezdičkou * (napr. "* Krojidlo") alebo hrubým písmom (Bold).
- *
- * 2. Otvorená textová otázka (dopisovanie odpovede žiakom):
- *    - Buď pod otázkou vo Worde nie sú žiadne možnosti odpovede (iba samotná otázka a prípadne obrázok),
- *    - alebo je pred otázkou hviezdička * (napr. "* 2. Popíš funkciu krojidla."), vtedy sa riadok pod ňou uloží ako vzorová odpoveď pre učiteľa.
- */
 export async function parseDocxQuestions(file) {
   const arrayBuffer = await file.arrayBuffer();
 
@@ -62,22 +51,27 @@ export async function parseDocxQuestions(file) {
   const parser = new DOMParser();
   const doc = parser.parseFromString(result.value, "text/html");
 
-  const blocks = Array.from(doc.body.children);
+  // Rozbalíme aj položky <li> z Word odrážkových/číslovaných zoznamov na samostatné bloky
+  const blocks = [];
+  for (const child of Array.from(doc.body.children)) {
+    if (child.tagName === "UL" || child.tagName === "OL") {
+      for (const li of Array.from(child.querySelectorAll(":scope > li"))) {
+        blocks.push(li);
+      }
+    } else {
+      blocks.push(child);
+    }
+  }
+
   const questions = [];
   let currentQuestion = null;
 
   for (const el of blocks) {
     const img = el.querySelector("img") || (el.tagName === "IMG" ? el : null);
+    const imgSrc = img ? img.getAttribute("src") : null;
     const rawText = (el.textContent || "").trim();
 
-    if (img && currentQuestion) {
-      currentQuestion.image = img.getAttribute("src");
-    }
-
-    if (!rawText) {
-      continue;
-    }
-
+    // 1. NAJPRV skontrolujeme, či tento blok nezačína NOVOU otázkou
     const starBeforeNumberMatch = rawText.match(/^\*+\s*(\d+)[\.\)]\s*(.+)$/);
     const numberBeforeStarMatch = rawText.match(/^(\d+)[\.\)]\s*\*+\s*(.+)$/);
     const normalQuestionMatch = rawText.match(/^(\d+)[\.\)]\s*(.+)$/);
@@ -98,7 +92,8 @@ export async function parseDocxQuestions(file) {
         explicitText: explicitTextQuestion,
         type: explicitTextQuestion ? "text" : "choice",
         text: match[2].trim(),
-        image: img ? img.getAttribute("src") : null,
+        // Ak bol obrázok vložený priamo v odseku s touto novou otázkou, patrí TEJTO novej otázke
+        image: imgSrc,
         options: [],
         correctIndices: [],
         referenceAnswer: ""
@@ -106,9 +101,19 @@ export async function parseDocxQuestions(file) {
       continue;
     }
 
+    // 2. Ak to NIE JE nová otázka a blok obsahuje obrázok, priradíme ho aktuálnej otázke
+    if (imgSrc && currentQuestion) {
+      currentQuestion.image = imgSrc;
+    }
+
+    if (!rawText) {
+      continue;
+    }
+
     if (currentQuestion) {
+      // Vzorová odpoveď pre učiteľa pri textovej otázke
       if (currentQuestion.explicitText) {
-        const cleanHint = rawText.replace(/^\*+\s*/, "").trim();
+        const cleanHint = rawText.replace(/^[\*\-–—]+\s*/, "").trim();
         if (cleanHint) {
           currentQuestion.referenceAnswer = currentQuestion.referenceAnswer
             ? `${currentQuestion.referenceAnswer} | ${cleanHint}`
@@ -120,14 +125,16 @@ export async function parseDocxQuestions(file) {
       let optionText = rawText;
       let isCorrect = false;
 
-      if (optionText.startsWith("*")) {
+      // Podpora pre * alebo - na začiatku správnej odpovede
+      if (/^[\*\-–—]\s*/.test(optionText)) {
         isCorrect = true;
-        optionText = optionText.replace(/^\*+\s*/, "").trim();
+        optionText = optionText.replace(/^[\*\-–—]+\s*/, "").trim();
       } else if (optionText.endsWith("*")) {
         isCorrect = true;
         optionText = optionText.replace(/\s*\*+$/, "").trim();
       }
 
+      // Podpora pre tučné písmo (Bold) celej odpovede
       if (!isCorrect && el.querySelector("strong, b")) {
         const boldText = (
           el.querySelector("strong, b").textContent || ""
@@ -137,6 +144,7 @@ export async function parseDocxQuestions(file) {
         }
       }
 
+      // Odstránenie prípadného písmena možnosti (a), b., C)...)
       optionText = optionText.replace(/^[a-fA-F][\.\)]\s*/, "").trim();
 
       if (optionText) {
@@ -154,7 +162,6 @@ export async function parseDocxQuestions(file) {
     questions.push(currentQuestion);
   }
 
-  // Ak otázka nemá pod sebou žiadne možnosti odpovede, automaticky sa prepne na otvorenú textovú otázku
   const errors = [];
   questions.forEach((q, idx) => {
     const num = q.questionNumber || idx + 1;
@@ -167,7 +174,7 @@ export async function parseDocxQuestions(file) {
 
     if (q.type !== "text" && q.options.length < 2) {
       errors.push(
-        `Otázka č. ${num} ("${q.text}") má len 1 možnosť. Pre výberovú otázku zadaj aspoň 2 možnosti, alebo ich vymaž pre textovú odpoveď.`
+        `Otázka č. ${num} ("${q.text}") má menej ako 2 možnosti.`
       );
     }
     if (q.type === "text" && !q.text) {
