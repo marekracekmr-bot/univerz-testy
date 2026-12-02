@@ -80,6 +80,7 @@ function QuizOrganizer({ goBack }) {
   const [restoring, setRestoring] = useState(true);
   const [starting, setStarting] = useState(false);
   const [finishing, setFinishing] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [gradingKey, setGradingKey] = useState(null);
   const [error, setError] = useState("");
 
@@ -661,6 +662,46 @@ function QuizOrganizer({ goBack }) {
     }
   }
 
+  // =========================================
+  // NÚDZOVÉ ZATVORENIE TESTU A VYMAZANIE RELÁCIE (BEZ F12)
+  // =========================================
+
+  async function forceCloseAndReset() {
+    const confirmed = window.confirm(
+      "Naozaj chceš núdzovo uzavrieť tento test a vymazať uloženú reláciu?"
+    );
+    if (!confirmed) return;
+
+    setResetting(true);
+    setError("");
+
+    try {
+      if (roomId && room?.status !== "finished") {
+        await supabase
+          .from("quiz_rooms")
+          .update({
+            status: "finished",
+            finished_at: new Date().toISOString()
+          })
+          .eq("id", roomId);
+      }
+    } catch (err) {
+      console.error("Chyba pri núdzovom uzatváraní testu v DB:", err);
+    } finally {
+      clearOrganizerSession();
+      localQuestionsRef.current = [];
+      setRoomCode(null);
+      setRoomId(null);
+      setRoom(null);
+      setPlayers([]);
+      setParsedQuestions([]);
+      setParseErrors([]);
+      setFileName("");
+      setJoinRoomCodeInput("");
+      setResetting(false);
+    }
+  }
+
   function handleExitOrganizer() {
     if (room?.status === "finished") {
       clearOrganizerSession();
@@ -987,7 +1028,31 @@ function QuizOrganizer({ goBack }) {
           )}
         </div>
 
-        <button onClick={handleExitOrganizer}>⬅ Späť</button>
+        <div
+          style={{
+            display: "flex",
+            gap: "10px",
+            justifyContent: "center",
+            flexWrap: "wrap"
+          }}
+        >
+          <button onClick={handleExitOrganizer}>⬅ Späť</button>
+
+          <button
+            type="button"
+            onClick={forceCloseAndReset}
+            disabled={resetting}
+            style={{
+              backgroundColor: "#fee2e2",
+              borderColor: "#dc2626",
+              color: "#7f1d1d"
+            }}
+          >
+            {resetting
+              ? "⏳ Zatváram..."
+              : "🗑️ Zavrieť test a resetovať obrazovku"}
+          </button>
+        </div>
       </div>
     );
   }
@@ -1259,7 +1324,31 @@ function QuizOrganizer({ goBack }) {
           )}
         </div>
 
-        <button onClick={handleExitOrganizer}>⬅ Späť</button>
+        <div
+          style={{
+            display: "flex",
+            gap: "10px",
+            justifyContent: "center",
+            flexWrap: "wrap"
+          }}
+        >
+          <button onClick={handleExitOrganizer}>⬅ Späť</button>
+
+          <button
+            type="button"
+            onClick={forceCloseAndReset}
+            disabled={resetting}
+            style={{
+              backgroundColor: "#fee2e2",
+              borderColor: "#dc2626",
+              color: "#7f1d1d"
+            }}
+          >
+            {resetting
+              ? "⏳ Zatváram..."
+              : "🗑️ Zavrieť test a resetovať obrazovku"}
+          </button>
+        </div>
       </div>
     );
   }
